@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -39,12 +40,13 @@ public final class PhotoTest {
                 .putShort((short) 0).putShort((short) value).put((byte) 0);
     }
 
-    private static final class Camera implements Transport, Monitor.PhotoReader {
+    static final class Camera implements Transport, Monitor.PhotoReader {
         final ArrayDeque<Monitor.PhotoFile> queue = new ArrayDeque<>();
         final List<Integer> buttons = new ArrayList<>();
         int dest = 0x11, state = 0, infoCount, fileCount, error, reportedSize, expectedSize;
         boolean brokenName, failPress;
         Thread owner;
+        CountDownLatch consumed, release;
 
         @Override public byte[] call(int op, byte[] out, int... params) throws IOException {
             if (owner == null) owner = Thread.currentThread();
@@ -95,16 +97,44 @@ public final class PhotoTest {
 
         @Override public byte[] readPhoto(int size) throws IOException {
             expectedSize = size;
-            return call(0x1009, null, Monitor.PHOTO_HANDLE);
+            byte[] data = call(0x1009, null, Monitor.PHOTO_HANDLE);
+            if (consumed != null) {
+                consumed.countDown();
+                try { check(release.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new IOException(e); }
+            }
+            return data;
         }
 
         @Override public void close() { check(owner == Thread.currentThread()); }
     }
 
+    private static void interruptedPull() throws Exception {
+        Camera camera = new Camera();
+        camera.queue.add(new Monitor.PhotoFile("DSC00123.JPG", JPEG, 0));
+        camera.state = 0x8001;
+        camera.consumed = new CountDownLatch(1);
+        camera.release = new CountDownLatch(1);
+        try (Monitor monitor = new Monitor(() -> camera, UUID.randomUUID())) {
+            check(monitor.command("usb").contains("\"online\":true"));
+            FutureTask<Boolean> pull = new FutureTask<>(() -> {
+                Monitor.PhotoFile file = monitor.takePhotoFile();
+                return file.bytes() == JPEG && Thread.currentThread().isInterrupted();
+            });
+            Thread client = new Thread(pull);
+            client.start();
+            check(camera.consumed.await(5, TimeUnit.SECONDS));
+            client.interrupt();
+            camera.release.countDown();
+            check(pull.get(5, TimeUnit.SECONDS));
+            check(camera.fileCount == 1 && monitor.takePhotoFile() == null);
+        }
+    }
+
     private static void queue() throws Exception {
         Camera camera = new Camera();
-        camera.queue.add(new Monitor.PhotoFile("DSC00123.ARW", RAW));
-        camera.queue.add(new Monitor.PhotoFile("DSC00123.JPG", JPEG));
+        camera.queue.add(new Monitor.PhotoFile("DSC00123.ARW", RAW, 0));
+        camera.queue.add(new Monitor.PhotoFile("DSC00123.JPG", JPEG, 0));
         try (Monitor monitor = new Monitor(() -> camera, UUID.randomUUID())) {
             check(monitor.takePhotoFile() == null);
             check(monitor.command("usb").contains("\"online\":true"));
@@ -139,7 +169,7 @@ public final class PhotoTest {
                 check(file.name().equals(result.name()) && Arrays.equals(file.bytes(), result.bytes()));
             }
             check(camera.fileCount == 2 && monitor.takePhotoFile() == null);
-            camera.queue.add(new Monitor.PhotoFile("DSC00124.JPG", JPEG));
+            camera.queue.add(new Monitor.PhotoFile("DSC00124.JPG", JPEG, 0));
             camera.state = 0x8001;
             camera.reportedSize = JPEG.length + 1;
             try { monitor.takePhotoFile(); throw new AssertionError(); } catch (IOException expected) { }
@@ -211,6 +241,7 @@ public final class PhotoTest {
         RAW[2] = 42;
         RAW[3] = 0;
         queue();
+        interruptedPull();
         wia();
         wifi();
         System.out.println("Tether queue, WIA packets and PTP/IP loopback OK");

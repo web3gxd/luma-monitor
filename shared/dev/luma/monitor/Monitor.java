@@ -18,7 +18,7 @@ public final class Monitor implements Closeable {
 
     static final int PHOTO_HANDLE = 0xFFFFC001;
     static final int MAX_PHOTO_BYTES = 64 * 1024 * 1024;
-    record PhotoFile(String name, byte[] bytes) { }
+    record PhotoFile(String name, byte[] bytes, long connection) { }
     interface PhotoReader {
         byte[] readPhoto(int size) throws IOException;
     }
@@ -29,6 +29,7 @@ public final class Monitor implements Closeable {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Transport device;
     private boolean session;
+    private long connection;
     private Properties props;
     private String lastError;
     private int frameErrors;
@@ -86,6 +87,7 @@ public final class Monitor implements Closeable {
         frameErrors = 0;
         plainStatus = false;
         device = input.equals("usb") ? usb.open() : new Wifi(input.substring(5), guid);
+        connection++;
         if (!device.managesSession()) {
             device.call(0x1001, null);
             device.call(0x1002, null, 1);
@@ -231,13 +233,21 @@ public final class Monitor implements Closeable {
     // Keep readiness, ObjectInfo and the consuming GetObject on the same COM
     // thread, without a preview request or another poll between them.
     PhotoFile takePhotoFile() throws Exception {
+        boolean interrupted = false;
         try {
-            return worker.submit(this::pollPhoto).get();
+            var pull = worker.submit(this::pollPhoto);
+            // GetObject consumes a queue entry. Never resubmit or abandon that entry.
+            while (true) {
+                try { return pull.get(); }
+                catch (InterruptedException e) { interrupted = true; }
+            }
         } catch (RejectedExecutionException closed) {
             return null;
         } catch (ExecutionException e) {
             if (e.getCause() instanceof Exception cause) throw cause;
             throw e;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -256,7 +266,7 @@ public final class Monitor implements Closeable {
             byte[] data = device instanceof PhotoReader reader ? reader.readPhoto(size)
                     : device.call(0x1009, null, PHOTO_HANDLE);
             if (data.length != size) throw new IOException("Размер снимка не совпал с описанием Sony");
-            return new PhotoFile(name, data);
+            return new PhotoFile(name, data, connection);
         } catch (Transport.PtpError e) {
             if (e.code == 0x2019 || e.code == 0x2009) return null;
             throw e;

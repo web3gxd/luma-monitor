@@ -74,9 +74,9 @@ document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'), img=$('pImage'),mask=$('pMask');
-let items=[],folder='',rev=0,selected=null,run=0,seq=0,liveTimer,tick,holdTimer,lastPlot=0;
-let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=false,clean=false,deadline=0;
-let errorTimer, objectUrl, review=false, loaded=false, pausedVideo=false;
+let items=[],folder='',rev=0,selected=null,run=0,seq=0,tick,holdTimer,lastPlot=0;
+let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
+let errorTimer, objectUrl, review=false, loaded=false, pausedVideo=false, writeBlocked=false;
 const edits=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
@@ -91,7 +91,10 @@ const showError=text=>{
 const command=async cmd=>{
     const r=await fetch('/photos?'+cmd,{headers});
     if(!r.ok)throw Error('Проверь соединение с LUMA Monitor');
-    const data=await r.json();if(data.error)throw Error(data.error);
+    const data=await r.json();
+    if(data.pending){writeBlocked=true;controls();}
+    if(data.error)throw Error(data.error);
+    if(writeBlocked&&(data.items||cmd==='end')){writeBlocked=false;showError('');controls();}
     return data;
 };
 const image=async cmd=>{
@@ -120,7 +123,7 @@ function caption(){
 function controls(){
     $('pSony').textContent=online?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     $('pCam').hidden=!online;
-    $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||status?.rec===1||changing;
+    $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||status?.rec===1||changing||writeBlocked;
     if(online&&status)for(const name of ['shutter','aperture','iso','wb','ev']){
         const setting=status.settings[name],id='fast-'+name;
         let select=$(id);
@@ -382,10 +385,10 @@ function schedule(delay){
 async function sync(choose=false){
     if(!studio||changing||saving||fetching){schedule(200);return;}
     const session=run;
-    fetching=true;
     let delay=online?400:800;
     try{
-        const data=await command(choose?'choose':((online&&status?.dest===17?'pull:':'list:')+rev));
+        fetching=command(choose?'choose':((online&&status?.dest===17?'pull:':'list:')+rev));
+        const data=await fetching;
         if(!studio||session!==run||!data.items)return;
         const changed=folder!==data.folder;
         const ids=new Set(items.map(i=>i.id));
@@ -408,18 +411,28 @@ async function sync(choose=false){
         controls();renderRoll();
         if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
     }catch(e){showError(e.message);delay=2500;}
-    finally{fetching=false;if(session===run)schedule(delay);}
+    finally{fetching=null;if(session===run)schedule(delay);}
 }
 action('pDir',async()=>{
     if(edits.size)return showError('Сначала сохрани оценки в XMP или отмени отбор');
     if(changing||saving)return;
     const session=run;
-    while(fetching&&session===run)await new Promise(r=>setTimeout(r,40));
-    if(session===run)await sync(true);
+    if(fetching)await fetching.catch(()=>{});
+    if(session===run&&!edits.size)await sync(true);
 });
-function closeStudio(){
+async function closeStudio(){
     if(saving||changing)return;
     if(edits.size&&!confirm('Есть незаписанные пометки. Выйти без сохранения?'))return;
+    changing=true;controls();clearTimeout(tick);
+    panel.inert=true;
+    try {
+        if(fetching)await fetching.catch(()=>{});
+        await command('end');
+    } catch(e) {
+        showError(e.message);schedule(1000);return;
+    } finally {
+        changing=false;panel.inert=false;controls();
+    }
     run++;clearTimeout(tick);stopTimer();seq++;
     studio=null;panel.hidden=true;document.body.classList.remove('studio');
     review=loaded=clean=false;panel.classList.remove('pClean');
@@ -427,18 +440,17 @@ function closeStudio(){
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
     edits.clear();items=[];selected=null;rev=0;folder='';renderRoll();
     $('pFolderName').textContent='Выбрать папку';
-    command('end').catch(()=>{});
     if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});
     frameTime=performance.now();resumeFrames();repaint(true);
 }
 action('pBack',closeStudio);
 window.addEventListener('beforeunload',event=>{
-    if(studio&&edits.size){event.preventDefault();event.returnValue='';}
+    if(studio&&(edits.size||writeBlocked||saving||changing)){event.preventDefault();event.returnValue='';}
 });
 window.addEventListener('resize',()=>{if(studio){position();renderRoll();}});
 document.addEventListener('keydown',e=>{
-    if(!studio||dialog.open||e.target.matches('select,input'))return;
+    if(!studio||panel.inert||dialog.open||e.target.matches('select,input'))return;
     if(e.ctrlKey||e.metaKey){
         if(e.code==='KeyS'){e.preventDefault();$('pApply').click();}
         return;

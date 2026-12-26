@@ -77,8 +77,11 @@ public final class Desktop {
                         body = photos.command(query,monitor).getBytes(StandardCharsets.UTF_8);
                     } catch (Exception e) {
                         if (exchange.getResponseCode()!=-1) return;
-                        body = ("{\"error\":" + PhotoFolder.quote(e.getMessage()==null ?
-                                "Ошибка передачи. Проверь папку и Sony" : e.getMessage())+"}").getBytes(StandardCharsets.UTF_8);
+                        boolean pending = photos.hasPendingWrite();
+                        String detail = pending ? "Файл ещё не сохранён. Проверь диск и доступ к папке. Оставь монитор открытым."
+                                : e.getMessage()==null ? "Ошибка передачи. Проверь папку и Sony" : e.getMessage();
+                        body = ("{\"pending\":" + pending + ",\"error\":" + PhotoFolder.quote(detail)+"}")
+                                .getBytes(StandardCharsets.UTF_8);
                     }
                     mime="application/json";
                 } else if (path.equals("/frame")) {

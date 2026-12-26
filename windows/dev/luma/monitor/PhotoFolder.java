@@ -21,12 +21,17 @@ final class PhotoFolder implements AutoCloseable {
     private record Shot(long id, String name, Path jpg, boolean raw, long time, long size) {}
     private final Map<Long,Shot> shots = new HashMap<>();
     private final Map<String,String> pairs = new HashMap<>();
+    private long connection;
     private final Set<Path> published = new HashSet<>();
     private final Map<Long,byte[]> cache = new LinkedHashMap<>();
     private record Rating(int stars, int pick) {}
     private final Map<Long,Rating> ratings = new HashMap<>();
     private Monitor.PhotoFile waiting;
     private long dirty;
+
+    synchronized boolean hasPendingWrite() {
+        return waiting != null;
+    }
 
     static String quote(String s) {
         return "\"" + s.replace("\\","\\\\").replace("\"","\\\"").replaceAll("[\\x00-\\x1f]"," ") + "\"";
@@ -53,6 +58,7 @@ final class PhotoFolder implements AutoCloseable {
 
     synchronized void open(Path folder) throws IOException {
         Path next = folder.toRealPath();
+        if (waiting != null) saveWaiting();
         WatchService events = next.getFileSystem().newWatchService();
         try { next.register(events, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE); }
         catch (IOException e) { events.close(); throw e; }
@@ -155,17 +161,29 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     // Publish only complete files. Never overwrite another session, even on repeated camera numbers.
-    synchronized Path save(Monitor.PhotoFile photo) throws IOException {
+    private Path saveWaiting() throws IOException {
+        Monitor.PhotoFile photo = waiting;
         byte[] b = photo.bytes();
         boolean jpeg = b.length>4 && b[0]==-1 && b[1]==-40 && b[2]==-1;
         boolean raw = b.length>8 && b[0]==73 && b[1]==73 && b[2]==42 && b[3]==0;
-        if (!jpeg && !raw) throw new IOException("Неизвестный формат Sony. Проверь карту и формат RAW + JPEG");
+        if (!jpeg && !raw) {
+            waiting = null;
+            throw new IOException("Файл Sony пропущен. Проверь оригинал на карте и формат RAW + JPEG");
+        }
+        if (connection != photo.connection()) {
+            pairs.clear();
+            connection = photo.connection();
+        }
         String name = photo.name();
-        String key = name != null && name.matches("(?i)[a-z0-9_-]{1,72}\\.(arw|jpe?g)") ? stem(name) : "SONY";
+        boolean named = name != null && name.matches("(?i)[a-z0-9_-]{1,72}\\.(arw|jpe?g)");
+        String key = named ? stem(name) : "SONY";
         if (key.matches("CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]")) key = "SONY_"+key;
         String ext = jpeg ? ".JPG" : ".ARW";
-        String base = pairs.get(key);
-        boolean second = base != null && !Files.exists(root.resolve(base+ext),LinkOption.NOFOLLOW_LINKS);
+        String base = named ? pairs.get(key) : null;
+        boolean second = base != null && Files.isRegularFile(root.resolve(base+(jpeg?".ARW":".JPG")),LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(root.resolve(base+ext),LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(root.resolve(base+".JPEG"),LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(root.resolve(base+".xmp"),LinkOption.NOFOLLOW_LINKS);
         if (!second) {
             base = key;
             for (int i=1; Files.exists(root.resolve(base+".ARW")) || Files.exists(root.resolve(base+".JPG"))
@@ -176,8 +194,9 @@ final class PhotoFolder implements AutoCloseable {
         try {
             Files.write(temp,b);
             Files.move(temp,dest);
+            waiting = null;
         } finally { Files.deleteIfExists(temp); }
-        if (second) pairs.remove(key); else pairs.put(key,base);
+        if (second) pairs.remove(key); else if (named) pairs.put(key,base);
         published.add(dest.getFileName());
         // Direct captures only change one pair, even in a folder with thousands of frames.
         if (jpeg) {
@@ -233,8 +252,7 @@ final class PhotoFolder implements AutoCloseable {
                     waiting = camera.takePhotoFile();
                 }
                 if (waiting==null) break;
-                Path saved = save(waiting);
-                waiting = null;
+                Path saved = saveWaiting();
                 latest = saved.getFileName().toString();
                 if (latest.endsWith(".JPG")) break;
             }
@@ -296,6 +314,7 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     @Override public synchronized void close() throws IOException {
+        if (waiting != null) saveWaiting();
         if (watch!=null) watch.close();
         watch=null;
         root=null;
@@ -304,6 +323,7 @@ final class PhotoFolder implements AutoCloseable {
         shots.clear();
         ratings.clear();
         cache.clear();
+        rawOnly=0;
         dirty=0;
         revision++;
     }

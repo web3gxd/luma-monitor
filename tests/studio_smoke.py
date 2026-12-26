@@ -1,0 +1,49 @@
+"""Windows photo-mode UI with delayed replies. No local folders or devices are accessed."""
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+from web_smoke import WEB
+
+
+def check(page):
+    shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/photos":
+            cmd = url.query
+            if cmd.startswith(("image:", "thumb:")):
+                return route.fulfill(path=WEB / "teton.jpg")
+            if cmd == "list:0":
+                return route.fulfill(json=dict(folder="Test", revision=1, items=shots))
+            if cmd == "end":
+                return route.fulfill(json={"error": "Pending write", "pending": True})
+            return route.fulfill(json={})
+        if url.path == "/api":
+            return route.fulfill(json={})
+        name = url.path.removeprefix("/") or "index.html"
+        folder = WEB.parent / "windows/web" if name in ("studio.js", "studio.css") else WEB
+        if "/" in name or not (folder / name).is_file():
+            return route.fulfill(status=404)
+        route.fulfill(path=folder / name)
+
+    page.route("**/*", serve)
+    page.goto("http://127.0.0.1:49664/#test")
+    expect(page.locator("#pixels")).to_have_text("1280×720")
+    page.click("#photoMode")
+    caption = page.locator("#pCaption")
+    expect(caption).to_contain_text("DSC00004.JPG")
+    page.click("#pBack")
+    expect(page.locator("#pNotice")).to_have_text("Pending write")
+    expect(page.locator("#studio")).to_be_visible()
+    assert not errors, errors
+    print("PASS stay in photo mode if a write is pending")
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        with pw.chromium.launch(args=["--disable-webgl"]) as browser:
+            check(browser.new_page(viewport={"width": 1280, "height": 853}, device_scale_factor=2.25))

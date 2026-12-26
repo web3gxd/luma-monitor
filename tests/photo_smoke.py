@@ -128,6 +128,7 @@ def check(p, url, root, ip):
     p.wait_for_timeout(500)
     p.screenshot(path=str(ROOT/'.lab/photo.png'))
     p.click('#pBack')
+    expect(p.locator('#studio')).to_be_hidden()
     expect(p.locator('#log')).to_have_attribute('aria-pressed','true')
     assert not errors,errors
     print('PASS folder watcher, foreign XMP protected and video settings restored')
