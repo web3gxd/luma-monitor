@@ -240,6 +240,7 @@ function adjustCutout(){
         for(const b of buttons){
             b.style.removeProperty('grid-area');
             b.style.removeProperty('border-radius');
+            b.style.removeProperty('padding');
         }
         for(const el of [dock,$('left'),$('right')]){
             el.classList.remove('balanced');
@@ -247,15 +248,10 @@ function adjustCutout(){
         }
         if(locked)return;
         if(innerWidth<=innerHeight){
-            for(const area of [$('left'),$('right')]){
-                const box=area.getBoundingClientRect();
-                const cut=cuts.find(r=>r[1]<box.bottom&&r[3]>box.top);
-                const list=buttons.filter(b=>area.contains(b)&&b.offsetWidth);
-                const mid=Math.round(list.length/2);
-                // In portrait, split around the camera without a displaced second row.
-                area.style.setProperty('--hole',cut?(cut[2]-cut[0]+8)+'px':'0px');
-                list.forEach((b,i)=>b.classList.toggle('afterHole',i===mid));
-            }
+            const top=Math.max(0,...cuts.filter(c=>c[1]<60).map(c=>c[3]));
+            const bottom=Math.max(0,...cuts.filter(c=>c[3]>innerHeight-60).map(c=>innerHeight-c[1]));
+            document.body.style.setProperty('--portrait-top',top+'px');
+            document.body.style.setProperty('--portrait-bottom',Math.max(6,radius*.35,bottom)+'px');
             return;
         }
         const rails=opt.arrangement==='edges';
@@ -266,11 +262,14 @@ function adjustCutout(){
                 .sort((a,b)=>Number(getComputedStyle(a).order)-Number(getComputedStyle(b).order));
             if(!list.length||(!cut&&!radius))continue;
             const cols=rails?1:Number(document.body.style.getPropertyValue('--columns'));
-            const gap=4,pad=6;
+            const compact=innerHeight<=344;
+            const gap=compact?2:4,pad=compact?3:6;
+            area.style.setProperty('--dock-gap',gap+'px');
+            area.style.setProperty('--dock-pad',pad+'px');
             // Each bank uses complete rows. Keep the optical axis clear across the whole rail.
             const top=box.top+pad,bottom=box.bottom-pad;
-            const upper=cut?Math.max(0,cut[1]-top-4):bottom-top;
-            const lower=cut?Math.max(0,bottom-cut[3]-4):0;
+            const upper=cut?Math.max(0,cut[1]-top-gap):bottom-top;
+            const lower=cut?Math.max(0,bottom-cut[3]-gap):0;
             const totalRows=Math.ceil(list.length/cols);
             let above=lower?Math.round(totalRows*upper/(upper+lower)):totalRows;
             let below=totalRows-above;
@@ -279,7 +278,7 @@ function adjustCutout(){
             }
             if(upper>40&&lower>40){
                 above=Math.max(1,above);below=Math.max(1,below);
-                if(Math.min(upper/above,lower/below)<37&&cols<4&&!rails){
+                if(Math.min(upper/above,lower/below)<37&&cols===3&&!rails){
                     above=Math.max(1,Math.floor(upper/37));below=Math.max(1,Math.floor(lower/37));
                 }
             }
@@ -298,11 +297,17 @@ function adjustCutout(){
                         b.style.gridArea=rows.length+' / '+first+' / auto / '+end;
                         const outer=area===$('left')?col===0:col===k-1;
                         if(outer && radius){
-                            const arc=Math.min(radius-pad,cell*.72,box.width/k*.68);
+                            const arc=Math.max(9,Math.min(radius-pad,cell-7,box.width/k-10));
                             const upperEdge=box.top<1 && pos<=k;
                             const lowerEdge=pos===list.length;
                             const a=upperEdge?arc:9,d=lowerEdge?arc:9;
                             b.style.borderRadius=(area===$('left')?[a,9,9,d]:[9,a,d,9]).join('px ')+'px';
+                            if(upperEdge||lowerEdge){
+                                const side=Math.min(8,radius*.14);
+                                const inset=Math.min(6,Math.max(0,cell-38));
+                                b.style.padding=[upperEdge?inset:0,area===$('left')?0:side,
+                                    lowerEdge?inset:0,area===$('left')?side:0].join('px ')+'px';
+                            }
                         }
                     }
                 }
@@ -327,7 +332,7 @@ function size() {
     const w=Math.min(width,sh*ratio);
     if(mobile) {
         document.body.style.setProperty('--slot',slot+'px');
-        const columns=slot>=205?4:slot>=149?3:2;
+        const columns=slot>=(sideScope?186:205)?4:slot>=149?3:2;
         document.body.style.setProperty('--columns',columns);
         document.body.style.setProperty('--still-span',columns===3?'1':'2');
         document.body.style.setProperty('--rec-span',columns===3?'3':'1');
@@ -837,7 +842,10 @@ function stopLocal() {
 function connected(state) {
     online=state;
     if(!state)studio?.update();
-    if(mobile)(state?document.querySelector('.tray'):$('right')).append($('still'));
+    if(mobile){
+        $('still').removeAttribute('style');
+        (state?document.querySelector('.tray'):$('right')).append($('still'));
+    }
     document.body.classList.toggle('sony',state);
     adjustCutout();
     for(const id of ['disconnect','camera','rec'])$(id).hidden=!state;
