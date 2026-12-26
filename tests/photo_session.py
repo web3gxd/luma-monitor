@@ -117,8 +117,8 @@ def main():
     parser.add_argument("--shots", type=int, default=12)
     parser.add_argument("--raw-mib", type=int, default=8)
     args = parser.parse_args()
-    if not __debug__ or not 2 <= args.shots <= 50 or not 1 <= args.raw_mib <= 32:
-        parser.error("Use assertions, 2–50 shots, 1–32 MiB synthetic RAW")
+    if not __debug__ or not 2 <= args.shots <= 50 or not 1 <= args.raw_mib <= 64:
+        parser.error("Use assertions, 2–50 shots, 1–64 MiB synthetic RAW")
     desktop_smoke.EXE = args.exe.resolve(strict=True)
     base = (desktop_smoke.ROOT / "web/teton.jpg").read_bytes()
     with Image.open(BytesIO(base)) as image, BytesIO() as data:

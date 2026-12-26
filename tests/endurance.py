@@ -69,7 +69,7 @@ def run(page, url, args):
     page.locator("#local").wait_for(state="visible")
     until(page, "online && original.width===1024 && $('warning').hidden")
     page.evaluate("""() => {
-        window.soak={frames:0,graphs:0,prev:0,maxGap:0};
+        window.soak={frames:0,graphs:0,prev:0,maxGap:0,gaps:[]};
         let start=0,received=0;
         const push=feed, show=displayMeters, get=readLiveFrame;
         readLiveFrame=async codec=>{
@@ -83,6 +83,7 @@ def run(page, url, args):
             push(image,w,h);
             const end=performance.now();
             soak.frames++;
+            if(soak.prev)soak.gaps.push(end-soak.prev);
             if(soak.prev&&start>=soak.prev&&end-soak.prev>soak.maxGap){
                 soak.maxGap=end-soak.prev;
                 soak.slowest={at:performance.timeOrigin+start,waiting:start-soak.prev,
@@ -111,10 +112,12 @@ def run(page, url, args):
             """mode=>{
             setLock(mode==='clean');
             toggleSide(mode==='hidden');
-            soak={frames:0,graphs:0,prev:0,maxGap:0};
+            soak={frames:0,graphs:0,prev:0,maxGap:0,gaps:[]};
         }""",
             mode,
         )
+        if desktop is not None:
+            cpu = desktop.cpu_times()
         start = time.monotonic()
         page.wait_for_timeout(min(args.interval, left) * 1000)
         runtime = time.monotonic() - start
@@ -126,6 +129,11 @@ def run(page, url, args):
         counters = session.send("Memory.getDOMCounters")
         heap = session.send("Runtime.getHeapUsage")
         sample.pop("prev")
+        gaps = sorted(sample.pop("gaps"))
+        for percentile in (50, 95, 99):
+            if gaps:
+                sample[f"p{percentile}Gap"] = round(gaps[(len(gaps) * percentile - 1) // 100], 2)
+        sample["over100ms"] = sum(gap > 100 for gap in gaps)
         if "slowest" in sample:
             stages = sample["slowest"]
             start_ms = stages.pop("at")
@@ -149,8 +157,14 @@ def run(page, url, args):
             nodes=counters["nodes"],
         )
         if desktop is not None:
+            end_cpu = desktop.cpu_times()
+            memory = desktop.memory_info()
+            if hasattr(memory, "private"):
+                sample["privateMiB"] = round(memory.private / 1048576, 2)
+            elapsed_cpu = end_cpu.user + end_cpu.system - cpu.user - cpu.system
             sample.update(
-                exeMiB=round(desktop.memory_info().rss / 1048576, 2),
+                exeCpuMsPerFrame=round(elapsed_cpu * 1000 / max(1, sample["frames"]), 3),
+                exeMiB=round(memory.rss / 1048576, 2),
                 handles=desktop.num_handles(),
                 threads=desktop.num_threads(),
             )

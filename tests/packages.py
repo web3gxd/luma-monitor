@@ -1,6 +1,10 @@
 """Verify the shipped programs match this checkout, without opening a camera."""
+
 import argparse
+import os
 from pathlib import Path
+import re
+import subprocess
 from zipfile import ZipFile
 
 
@@ -8,8 +12,33 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "LUMA Monitor"
 
 
+def android_identity(apk, version, code):
+    sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+    tools = max(
+        (
+            p
+            for p in sdk.iterdir()
+            if re.fullmatch(r"\d+\.\d+\.\d+", p.name)
+            and (p / "aapt2.exe").is_file()
+            and (p / "lib/apksigner.jar").is_file()
+        ),
+        key=lambda p: tuple(map(int, p.name.split("."))),
+    )
+    info = subprocess.check_output([tools / "aapt2.exe", "dump", "badging", apk], encoding="utf-8")
+    assert f"package: name='dev.luma.monitor' versionCode='{code}' versionName='{version}' " in info, (
+        "Wrong Android package"
+    )
+    assert "application-debuggable" not in info
+    assert "launchable-activity: name='dev.luma.monitor.MainActivity'" in info
+    subprocess.run(["java", "-jar", tools / "lib/apksigner.jar", "verify", apk], check=True)
+
+
 def check(release, windows_only):
     app = release / NAME
+    config = (ROOT / "android/build.gradle.kts").read_text(encoding="utf-8")
+    version = re.search(r'versionName\s*=\s*"([^"]+)"', config)[1]
+    launcher = (app / f"app/{NAME}.cfg").read_text(encoding="utf-8").splitlines()
+    assert f"java-options=-Djpackage.app-version={version}" in launcher, "Windows version mismatch"
     with ZipFile(release / f"{NAME} Windows.zip") as portable:
         expected = {p.relative_to(release).as_posix(): p for p in app.rglob("*") if p.is_file()}
         members = [i.filename for i in portable.infolist() if not i.is_dir()]
@@ -24,12 +53,15 @@ def check(release, windows_only):
                 assert jar.read("web/" + file.name) == file.read_bytes(), file
     print("PASS Windows ZIP, launcher, runtime, native library and web assets")
     if not windows_only:
-        with ZipFile(release / f"{NAME}.apk") as apk:
+        path = release / f"{NAME}.apk"
+        code = int(re.search(r"versionCode\s*=\s*(\d+)", config)[1])
+        android_identity(path, version, code)
+        with ZipFile(path) as apk:
             assert apk.testzip() is None
             assert not any(n in apk.namelist() for n in ("assets/studio.js", "assets/studio.css"))
             for file in (ROOT / "web").iterdir():
                 assert apk.read("assets/" + file.name) == file.read_bytes(), file
-        print("PASS Android assets, desktop tools excluded")
+        print(f"PASS Android {version} package, signature, assets, desktop tools excluded")
 
 
 if __name__ == "__main__":

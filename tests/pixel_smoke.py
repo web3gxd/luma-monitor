@@ -155,8 +155,10 @@ class Pixel:
         allowed = ("nexuslauncher", "launcher3") if home else (PACKAGE,)
         if not any(name in focus for name in allowed):
             raise RuntimeError("Not at launcher" if home else "Test app lost focus")
-        if int(self.shell("dumpsys battery | grep temperature:").split(":")[1]) > 380:
+        temperature = int(self.shell("dumpsys battery | grep temperature:").split(":")[1]) / 10
+        if temperature > 38:
             raise RuntimeError("Battery temperature above 38 °C")
+        return temperature
 
     def attach(self, apk, port, stack):
         self.guard(home=True)
@@ -293,14 +295,16 @@ class Pixel:
         ticks = sum(sum(map(int, x.rsplit(")", 1)[1].split()[11:13])) for x in lines[1:])
         return float(lines[0].split()[0]), ticks/self.ticks
 
-    def sample(self, profile, direct, seconds, work):
-        self.guard()
-        self.js("$('freeze').click();true")
-        time.sleep(.3)
-        assert self.js("frozen&&!acceptPreview")
-        self.js("previewPort=" + ("JpegPreview" if direct else "null") +
-                ";$('performance').value=" + json.dumps(profile) + ";refreshOptions();$('freeze').click();true")
-        time.sleep(2)
+    def sample(self, profile, direct, seconds, work, resume=False):
+        temperature = self.guard()
+        if not resume:
+            self.js("$('freeze').click();true")
+            time.sleep(.3)
+            assert self.js("frozen&&!acceptPreview")
+            self.js("previewPort=" + ("JpegPreview" if direct else "null") +
+                    ";$('performance').value=" + json.dumps(profile) + ";refreshOptions();$('freeze').click();true")
+            time.sleep(2)
+        assert self.js("$('performance').value") == profile
         key = "luma-" + secrets.token_hex(8)
         config = "/data/misc/perfetto-configs/" + key + ".cfg"
         trace = "/data/misc/perfetto-traces/" + key + ".pb"
@@ -322,7 +326,7 @@ class Pixel:
             self.adb("pull", trace, str(work / "power.pb"))
         finally:
             self.shell("rm -f " + config + " " + trace)
-        self.guard()
+        after_temperature = self.guard()
         assert self.js("online&&opt.peak&&opt.log&&!gpu.gl.getError()&&$('warning').hidden")
         assert self.js("!!previewPort") == direct and len(times) > 2 and graphs > 0
         # A decoder failure can silently force fetch even if the native port still exists.
@@ -331,6 +335,9 @@ class Pixel:
         gaps = sorted(y-x for x, y in zip(times, times[1:]))
         print(json.dumps(dict(profile=profile, route="binary" if direct else "fetch", frames=len(times), graphs=graphs,
                               fps=round(1000*len(gaps)/(times[-1]-times[0]), 2), p95_ms=round(gaps[int(.95*len(gaps))], 2),
+                              p99_ms=round(gaps[int(.99*len(gaps))], 2), max_ms=round(max(gaps), 2),
+                              over100ms=sum(value > 100 for value in gaps),
+                              battery_begin_C=temperature, battery_end_C=after_temperature,
                               cores=round((c1-c0)/(t1-t0), 3), java_bytes_per_frame=round((after-allocated)/len(times)),
                               java_gc=end_gc-gc, received=delivered, **power(work/"power.pb"))), flush=True)
 
@@ -346,6 +353,8 @@ if __name__ == "__main__":
                         help="After sampling, terminate only the QA WebView to exercise recovery (Android 10+)")
     parser.add_argument("--resolve", type=Path, help="Local 16-bit export to check against WebGL output")
     parser.add_argument("--seconds", type=int, default=15)
+    parser.add_argument("--sustain", type=int, default=1, choices=range(1, 16), metavar="N",
+                        help="Measure N consecutive intervals without stopping the stream between samples")
     args = parser.parse_args()
     if not __debug__ or not 5 <= args.seconds <= 60:
         parser.error("Leave assertions enabled and select a 5–60 second sample")
@@ -364,7 +373,8 @@ if __name__ == "__main__":
             runs += runs[::-1]
         print(f"Simulated USB packets ({args.usb_replay})" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
         for profile, direct in runs:
-            phone.sample(profile, direct, args.seconds, work)
+            for i in range(args.sustain):
+                phone.sample(profile, direct, args.seconds, work, resume=i > 0)
         phone.check_damaged_frame()
         if args.recovery:
             phone.recovery(args.recovery, cleanup)
