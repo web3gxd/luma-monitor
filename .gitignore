@@ -39,3 +39,5 @@ __pycache__/
 *.jpeg
 *.jpg
 !web/teton.jpg
+!docs/android.jpg
+!docs/windows.jpg

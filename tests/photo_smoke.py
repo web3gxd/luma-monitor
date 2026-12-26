@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from playwright.sync_api import sync_playwright, expect
 import mock_sony
 from desktop_smoke import ROOT, servers
+from reconnect_smoke import until
 from io import BytesIO
 from PIL import Image, ImageDraw
 
@@ -125,7 +126,7 @@ def check(p, url, root, ip):
         return box('pStrip').right < box('pCam').left && box('pCam').right <= innerWidth &&
           Math.abs(box('pSurface').width-innerWidth)<1 && Math.abs(box('pSurface').height-innerHeight)<1;
     }""")
-    p.wait_for_function("[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
+    until(p, "[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
     p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
