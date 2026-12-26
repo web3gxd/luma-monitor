@@ -62,18 +62,35 @@ function setPreference(key,value) {
 const headers={'X-Luma':ticket};
 let studio=null;
 if(!android && ticket) {
-    $('photoMode').hidden=false;
-    action('photoMode',async()=>{
+    const photoMode=$('photoMode');
+    photoMode.hidden=false;
+    const ready=()=>{
         if(recorder||pendingTake||working)throw Error('Сначала заверши запись или подключение');
-        if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{});
-        if(!window.openStudio) {
-            const script=document.createElement('script');
-            script.src='studio.js';
-            const loaded=new Promise((ok,fail)=>{script.onload=ok;script.onerror=()=>fail(Error('Не удалось открыть фото'));});
-            document.head.append(script);
-            await loaded;
-        }
-        window.openStudio();
+    };
+    action('photoMode',async()=>{
+        if(photoMode.disabled||studio)return;
+        ready();
+        photoMode.disabled=true;
+        const wasFull=!!document.fullscreenElement;
+        let full;
+        try {
+            // The fullscreen request needs the user's click, before the first await.
+            if(!wasFull&&document.fullscreenEnabled)full=document.documentElement.requestFullscreen().catch(()=>{});
+            if(!window.openStudio) {
+                const script=document.createElement('script');
+                script.src='studio.js';
+                const loaded=new Promise((ok,fail)=>{script.onload=ok;script.onerror=()=>fail(Error('Не удалось открыть фото'));});
+                document.head.append(script);
+                try {await loaded;} finally {script.remove();}
+            }
+            await full;
+            ready();
+            window.openStudio(wasFull);
+        } catch(e) {
+            await full;
+            if(!wasFull&&document.fullscreenElement)await document.exitFullscreen().catch(()=>{});
+            throw e;
+        } finally {photoMode.disabled=false;}
     });
 }
 $('uvc').hidden=$('full').hidden=android;

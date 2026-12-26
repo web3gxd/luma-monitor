@@ -53,6 +53,47 @@ def check_settings(page):
     print("PASS Sony settings handle ignored, rejected, read-only and stale commands")
 
 
+def check_entry(page):
+    errors = []
+    studio = page.locator("#studio")
+    button = page.locator("#photoMode")
+
+    # An unavailable script should leave the user in the original window with a working retry.
+    page.route("**/studio.js", lambda route: route.abort(), times=1)
+    page.click("#photoMode")
+    expect(page.locator("#toast")).to_have_text("Не удалось открыть фото")
+    expect(button).to_be_enabled()
+    if page.evaluate("!!document.fullscreenElement"):
+        errors.append("failed entry left full screen")
+        page.click("#full")
+        page.wait_for_function("!document.fullscreenElement")
+
+    page.click("#full")
+    page.wait_for_function("!!document.fullscreenElement")
+    page.click("#photoMode")
+    expect(page.locator("#pCaption")).to_contain_text("DSC00004.JPG")
+    page.click("#pBack")
+    expect(studio).to_be_hidden()
+    if not page.evaluate("!!document.fullscreenElement"):
+        errors.append("full-screen video was restored in a window")
+    else:
+        page.click("#full")
+        page.wait_for_function("!document.fullscreenElement")
+
+    page.goto("http://127.0.0.1:49664/?repeat#test")
+    expect(page.locator("#pixels")).to_have_text("1280×720")
+    # Two clicks before studio.js has loaded used to append two complete control panels.
+    page.evaluate("async () => {const open=$('photoMode');await Promise.all([open.onclick(),open.onclick()]);}")
+    if studio.count() != 1:
+        errors.append(f"{studio.count()} panels after quick re-entry")
+    else:
+        page.click("#pBack")
+        expect(studio).to_be_hidden()
+        page.wait_for_function("!document.fullscreenElement")
+    assert not errors, errors
+    print("PASS single photo panel, retry after load error and previous video fullscreen state")
+
+
 def check(page):
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
@@ -98,6 +139,10 @@ def check(page):
     page.route("**/*", serve)
     page.goto("http://127.0.0.1:49664/#test")
     expect(page.locator("#pixels")).to_have_text("1280×720")
+    blocked = False
+    check_entry(page)
+    blocked = True
+    thumbs.clear()
     page.click("#photoMode")
     caption = page.locator("#pCaption")
     expect(caption).to_contain_text("DSC00004.JPG")

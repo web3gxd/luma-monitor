@@ -77,7 +77,7 @@ const roll=panel.querySelector('.roll'),mask=$('pMask');
 let img=$('pImage'),opening=null,maskLimit=null,scopeMode=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
-let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false, folderReady=false;
+let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
 const edits=new Map(),thumbnails=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
@@ -489,7 +489,7 @@ async function closeStudio(){
     for(const id of thumbnails.keys())releaseThumbnail(id);
     edits.clear();items=[];selected=null;rev=0;folder='';folderReady=false;renderRoll();
     $('pFolderName').textContent='Выбрать папку';
-    if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
+    if(!videoFull&&document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});
     if(wasReview)resumeLive();
     repaint(true);
@@ -521,8 +521,9 @@ document.addEventListener('keydown',e=>{
     else if(e.code==='KeyZ')toggleZoom();
     else if(/^Digit[0-5]$/.test(e.code))edit({rating:+e.code.slice(-1)});
 });
-window.openStudio=()=>{
+window.openStudio=wasFull=>{
     if(studio)return;
+    videoFull=wasFull;
     run++;
     pausedVideo=source==='file'&&!video.paused;if(pausedVideo)video.pause();
     if(frozen&&online)$('freeze').click();
