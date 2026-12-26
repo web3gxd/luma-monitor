@@ -15,6 +15,10 @@ try {
         if ($LASTEXITCODE) { throw "$test failed" }
     }
     if ($JavaOnly) { return }
+    $packageArgs = @()
+    if (!(Test-Path -LiteralPath 'release/LUMA Monitor.apk')) { $packageArgs += '--windows-only' }
+    & python -B tests/packages.py @packageArgs
+    if ($LASTEXITCODE) { throw 'Package verification failed' }
     foreach ($test in 'web_smoke', 'mobile_smoke') {
         & python -B "tests/$test.py"
         if ($LASTEXITCODE) { throw "$test failed" }

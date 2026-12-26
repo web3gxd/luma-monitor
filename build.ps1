@@ -57,8 +57,11 @@ if (!$WindowsOnly) {
     Copy-Item -LiteralPath "$PSScriptRoot\android\build\outputs\apk\release\android-release.apk" -Destination "$stage\$name.apk"
 }
 
-# Keep the previous release intact in this build's staging directory. Never clean release/ recursively.
-$outputs = @($name)
+$archive = "$name Windows.zip"
+[IO.Compression.ZipFile]::CreateFromDirectory("$stage\$name", "$stage\$archive", [IO.Compression.CompressionLevel]::Optimal, $true)
+
+# Check every destination before publishing. Retain the previous set as a unit.
+$outputs = @($name, $archive)
 if (!$WindowsOnly) { $outputs += "$name.apk" }
 foreach ($leaf in $outputs) {
     $target = Join-Path $release.FullName $leaf
@@ -68,16 +71,31 @@ foreach ($leaf in $outputs) {
                 ($old.PSIsContainer -and !(Test-Path -LiteralPath "$target\app\monitor.jar" -PathType Leaf))) {
             throw "Unexpected release path: $target"
         }
-        Move-Item -LiteralPath $target -Destination "$stage\previous-$leaf"
-        Write-Host "Previous build saved to $stage\previous-$leaf"
     }
-    try {
-        Move-Item -LiteralPath "$stage\$leaf" -Destination $target
-    } catch {
-        if (!(Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath "$stage\previous-$leaf")) {
-            Move-Item -LiteralPath "$stage\previous-$leaf" -Destination $target
-        }
-        throw
-    }
-    Write-Host "Built $target"
 }
+$published = @()
+try {
+    foreach ($leaf in $outputs) {
+        $target = Join-Path $release.FullName $leaf
+        if (Test-Path -LiteralPath $target) {
+            Move-Item -LiteralPath $target -Destination "$stage\previous-$leaf"
+        }
+    }
+    foreach ($leaf in $outputs) {
+        $target = Join-Path $release.FullName $leaf
+        Move-Item -LiteralPath "$stage\$leaf" -Destination $target
+        $published += $leaf
+    }
+} catch {
+    foreach ($leaf in $published) {
+        Move-Item -LiteralPath "$release\$leaf" -Destination "$stage\$leaf"
+    }
+    foreach ($leaf in $outputs) {
+        if (Test-Path -LiteralPath "$stage\previous-$leaf") {
+            Move-Item -LiteralPath "$stage\previous-$leaf" -Destination "$release\$leaf"
+        }
+    }
+    throw
+}
+Write-Host "Built $($outputs -join ', ') in $release"
+Write-Host "Build stage and any previous versions: $stage"
