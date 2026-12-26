@@ -46,7 +46,7 @@ body.studio #toast{bottom:22%}
 #pStrip .roll{gap:4px}
 #pStrip .roll button{position:relative;overflow:hidden;width:clamp(54px,5.3vw,96px);height:clamp(36px,3.54vw,64px);padding:0;background:#252629;border:2px solid transparent;border-radius:5px}
 #pStrip .roll button.active{border-color:var(--lime)}
-#pStrip img{height:100%;width:100%;object-fit:cover}
+#pStrip img,#pStrip canvas{height:100%;width:100%;object-fit:cover}
 #pStrip i{position:absolute;left:2px;bottom:2px;background:#000b;color:#f6fafc;font:10px var(--mono);padding:2px 3px;border-radius:2px}
 #pStars{display:flex}
 #studio #pStars button{padding:0 2px;font:19px 'Segoe UI Symbol',sans-serif;color:#71767c}

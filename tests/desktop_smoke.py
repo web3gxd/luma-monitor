@@ -16,7 +16,7 @@ from web_smoke import displayed_image
 
 
 ROOT = Path(__file__).resolve().parents[1]
-JAR = ROOT / "release/LUMA Monitor/app/monitor.jar"
+EXE = ROOT / "release/LUMA Monitor/LUMA Monitor.exe"
 
 
 class Fixture(socketserver.ThreadingTCPServer):
@@ -33,16 +33,21 @@ def servers(ip, jpeg):
         worker = threading.Thread(target=camera.serve_forever, daemon=True)
         worker.start()
         try:
-            cmd = ["java", "-cp", str(JAR), "dev.luma.monitor.Desktop", "--test-server"]
-            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            cmd = [str(EXE), "--test-server"]
+            with subprocess.Popen(cmd, cwd=EXE.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                   creationflags=subprocess.CREATE_NO_WINDOW) as desktop:
+                timeout = threading.Timer(30, desktop.terminate)
+                timeout.start()
                 try:
                     launch = desktop.stdout.readline().strip()
+                    timeout.cancel()
                     if not re.fullmatch(r"http://127\.0\.0\.1:\d+/#[-0-9a-f]{36}", launch):
-                        raise RuntimeError("Desktop did not start. Check JDK 17 and monitor.jar.")
+                        raise RuntimeError("Windows launcher did not start. Check release contents.")
                     yield launch
                 finally:
-                    desktop.terminate()
+                    timeout.cancel()
+                    if desktop.poll() is None:
+                        desktop.terminate()
                     desktop.wait(timeout=10)
         finally:
             camera.shutdown()

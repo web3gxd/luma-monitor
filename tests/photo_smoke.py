@@ -126,7 +126,7 @@ def check(p, url, root, ip):
           Math.abs(box('pSurface').width-innerWidth)<1 && Math.abs(box('pSurface').height-innerHeight)<1;
     }""")
     p.wait_for_timeout(500)
-    p.screenshot(path=str(ROOT/'.lab/photo.png'))
+    p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
     expect(p.locator('#log')).to_have_attribute('aria-pressed','true')
@@ -161,5 +161,5 @@ if __name__=='__main__':
                 try:
                     check(page,url,folder,arg.bind)
                 except Exception:
-                    page.screenshot(path=str(ROOT/'.lab/failed.png'))
+                    page.screenshot(path=str(ROOT/'.lab/failed.png'), scale='css')
                     raise

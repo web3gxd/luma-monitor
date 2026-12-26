@@ -73,10 +73,11 @@ panel.innerHTML=`
 document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
-const roll=panel.querySelector('.roll'), img=$('pImage'),mask=$('pMask');
-let items=[],folder='',rev=0,selected=null,run=0,seq=0,tick,holdTimer,lastPlot=0;
+const roll=panel.querySelector('.roll'),mask=$('pMask');
+let img=$('pImage'),opening=null;
+let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
-let errorTimer, objectUrl, review=false, loaded=false, pausedVideo=false, writeBlocked=false;
+let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false;
 const edits=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
@@ -97,8 +98,8 @@ const command=async cmd=>{
     if(writeBlocked&&(data.items||cmd==='end')){writeBlocked=false;showError('');controls();}
     return data;
 };
-const image=async cmd=>{
-    const response=await fetch('/photos?'+cmd,{headers});
+const image=async (cmd,signal)=>{
+    const response=await fetch('/photos?'+cmd,{headers,signal});
     if(!response.ok)throw Error('Снимок недоступен');
     return URL.createObjectURL(await response.blob());
 };
@@ -116,7 +117,7 @@ function caption(){
     const shot=review&&current();
     const [badge,text]=$('pCaption').children;
     badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
-    text.textContent=shot?shot.name+(loaded?'   '+img.naturalWidth+' × '+img.naturalHeight:'')+
+    text.textContent=shot?shot.name+'   '+img.naturalWidth+' × '+img.naturalHeight+
         (shot.rating<0?'   XMP защищён':''):!folder?'Выбери папку съёмки':!online?'Просмотр папки':status?.dest!==17?'Для передачи установи PC+Camera на Sony':'ZV-E10   ·   '+(status.battery>=0?status.battery+'%':'')+'   ·   '+status.photos+' кадров на SD';
     pressed('pLive',!review);
 }
@@ -166,15 +167,24 @@ function renderRoll(){
         let button=[...roll.children].find(b=>b.photoId===item.id);
         if(!button){
             button=document.createElement('button');button.photoId=item.id;
-            const thumb=new Image();thumb.alt='';
-            button.append(thumb,document.createElement('i'));
+            if(review&&item.id===selected){
+                // Reuse the decoded still instead of asking ImageIO to decode 24 MP a second time.
+                const ratio=180/Math.max(img.naturalWidth,img.naturalHeight);
+                const thumb=makeCanvas(Math.max(1,Math.round(img.naturalWidth*ratio)),Math.max(1,Math.round(img.naturalHeight*ratio)));
+                thumb.getContext('2d').drawImage(img,0,0,thumb.width,thumb.height);
+                button.append(thumb);
+            }else{
+                const thumb=new Image();thumb.alt='';
+                button.append(thumb);
+                image('thumb:'+item.id).then(url=>{
+                    if(!button.isConnected)URL.revokeObjectURL(url);
+                    else thumb.src=url;
+                }).catch(()=>{});
+            }
+            button.append(document.createElement('i'));
             button.title=item.name;
             button.onclick=()=>openShot(item);
             roll.append(button);
-            image('thumb:'+item.id).then(url=>{
-                if(!button.isConnected)URL.revokeObjectURL(url);
-                else thumb.src=url;
-            }).catch(()=>{});
         }
         const m=mark(item);
         button.classList.toggle('active',review&&selected===item.id);
@@ -195,13 +205,14 @@ function renderRoll(){
     caption();
 }
 function move(step){
-    const list=filtered(),index=review?list.findIndex(i=>i.id===selected):-1;
+    const target=opening?.id??(review?selected:null);
+    const list=filtered(),index=list.findIndex(i=>i.id===target);
     const shot=list[index<0?(step<0?list.length-1:0):index+step];
     if(shot)openShot(shot);
 }
 function edit(changes){
     const shot=current();
-    if(!review||!shot||saving)return;
+    if(!review||!shot||saving||opening)return;
     if(!shot.raw)return showError('Для записи XMP нужна пара ARW + JPEG');
     if(shot.rating<0)return showError('У снимка уже есть сторонний XMP');
     stopTimer();
@@ -246,8 +257,8 @@ function autoReturn(){
     }
 }
 function live(){
-    stopTimer();seq++;
-    review=loaded=false;
+    stopTimer();opening?.controller.abort();opening=null;
+    review=false;
     $('pPhoto').hidden=true;img.removeAttribute('src');
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;
@@ -257,29 +268,37 @@ function live(){
 }
 async function openShot(shot,automatic=false){
     if(!shot||!studio)return;
-    const token=++seq;
+    opening?.controller.abort();
+    const controller=new AbortController();
+    const {signal}=controller;
+    opening={id:shot.id,controller};
     stopTimer();
+    let url;
     try{
-        const url=await image('image:'+shot.id);
-        const preload=new Image();preload.src=url;
-        try{await preload.decode();}catch{URL.revokeObjectURL(url);throw Error('JPEG ещё не готов или повреждён');}
-        if(token!==seq||!studio){URL.revokeObjectURL(url);return;}
-        if(objectUrl)URL.revokeObjectURL(objectUrl);
+        url=await image('image:'+shot.id,signal);
+        if(signal.aborted)return;
+        const next=new Image();next.src=url;
+        try{await next.decode();}catch{throw Error('JPEG ещё не готов или повреждён');}
+        if(signal.aborted||!studio||!items.some(i=>i.id===shot.id))return;
         const keep=review&&prefs.pKeep;
-        objectUrl=url;review=true;loaded=false;selected=shot.id;
-        img.src=url;
-        await img.decode();
-        if(token!==seq||!studio)return;
-        loaded=true;
+        next.id=img.id;next.alt='';
+        img.replaceWith(next);img=next;
+        if(objectUrl)URL.revokeObjectURL(objectUrl);
+        objectUrl=url;url=null;review=true;selected=shot.id;
         $('pPhoto').hidden=false;
         if(!keep){scale=1;tx=ty=0;}
         position();renderRoll();redraw();
         if(automatic)autoReturn();
-    }catch(e){if(token===seq)showError(e.message);}
+    }catch(e){
+        if(!signal.aborted){showError(e.message);renderRoll();}
+    }finally{
+        if(url)URL.revokeObjectURL(url);
+        if(opening?.controller===controller)opening=null;
+    }
 }
 function fit(){return Math.min(innerWidth/img.naturalWidth,innerHeight/img.naturalHeight);}
 function position(){
-    if(!loaded)return;
+    if(!review)return;
     const w=img.naturalWidth*fit(),h=img.naturalHeight*fit();
     const dx=Math.max(0,(w*scale-innerWidth)/2),dy=Math.max(0,(h*scale-innerHeight)/2);
     tx=Math.min(dx,Math.max(-dx,tx));ty=Math.min(dy,Math.max(-dy,ty));
@@ -290,15 +309,16 @@ function position(){
     $('pPhoto').classList.toggle('grab',scale>1);
 }
 function zoomAt(z,x=innerWidth/2,y=innerHeight/2){
-    if(!loaded)return;
+    if(!review)return;
     stopTimer();
-    z=Math.min(20,Math.max(1,z));
+    const native=one();
+    z=Math.min(Math.max(20,native),Math.max(Math.min(1,native),z));
     tx=(x-innerWidth/2)*(1-z/scale)+tx*z/scale;
     ty=(y-innerHeight/2)*(1-z/scale)+ty*z/scale;
     scale=z;position();
 }
 function one(){return 1/(fit()*devicePixelRatio);}
-function toggleZoom(e){zoomAt(scale>1?1:one()>1?one():2,e?.clientX,e?.clientY);}
+function toggleZoom(e){zoomAt(scale!==1?1:one()!==1?one():2,e?.clientX,e?.clientY);}
 const photo=$('pPhoto');
 photo.onwheel=e=>{e.preventDefault();zoomAt(scale*Math.exp(-e.deltaY*.002),e.clientX,e.clientY);};
 photo.ondblclick=toggleZoom;
@@ -326,7 +346,7 @@ function meters(now,force){
 }
 function drawMask(){
     mask.hidden=!prefs.clip;
-    if(!prefs.clip||!loaded)return;
+    if(!prefs.clip||!review)return;
     // One bounded raster per still. Only opacity changes during the blink.
     const ratio=Math.min(1,1920/Math.max(img.naturalWidth,img.naturalHeight));
     mask.width=Math.max(1,Math.round(img.naturalWidth*ratio));
@@ -350,7 +370,7 @@ function redraw(){
     $('pHist').hidden=$('pHistTitle').hidden=prefs.pCharts==='wave';
     $('pWave').hidden=$('pWaveTitle').hidden=prefs.pCharts==='hist';
     if(!review){repaint(true);return;}
-    if(!loaded||clean)return;
+    if(clean)return;
     if(prefs.charts)drawScopes(measure(img,{},null));
     drawMask();
 }
@@ -424,8 +444,9 @@ async function sync(choose=false){
             delay=40;
             if(data.saved.endsWith('.ARW')&&data.rawOnly)notify('ARW сохранён · ожидаю JPEG');
         }else if(changed&&data.rawOnly)notify('ARW без JPEG · '+data.rawOnly+'. Для просмотра нужна пара.');
-        controls();renderRoll();
+        controls();
         if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
+        else renderRoll();
     }catch(e){showError(e.message);delay=2500;}
     finally{fetching=null;if(session===run)schedule(delay);}
 }
@@ -449,9 +470,9 @@ async function closeStudio(){
     } finally {
         changing=false;panel.inert=false;controls();
     }
-    run++;clearTimeout(tick);stopTimer();seq++;
+    run++;clearTimeout(tick);stopTimer();opening?.controller.abort();opening=null;
     studio=null;panel.hidden=true;document.body.classList.remove('studio');
-    review=loaded=clean=false;panel.classList.remove('pClean');
+    review=clean=false;panel.classList.remove('pClean');
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
     edits.clear();items=[];selected=null;rev=0;folder='';renderRoll();

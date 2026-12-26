@@ -10,12 +10,15 @@ def check(page):
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
     saved = []
+    thumbs = []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
         url = urlsplit(route.request.url)
         if url.path == "/photos":
             cmd = url.query
+            if cmd.startswith("thumb:"):
+                thumbs.append(cmd)
             if cmd.startswith(("image:", "thumb:")):
                 return route.fulfill(path=WEB / "teton.jpg")
             if cmd == "list:0":
@@ -42,6 +45,21 @@ def check(page):
     page.click("#photoMode")
     caption = page.locator("#pCaption")
     expect(caption).to_contain_text("DSC00004.JPG")
+    page.click("#pOne")
+    expect(page.locator("#pStats")).to_have_text("100%")
+    assert abs(page.locator("#pSurface").bounding_box()["width"] * 2.25 - 1280) < 1
+    page.click("#pFit")
+    expect(page.locator("#pStats")).to_have_text("225%")
+    print("PASS 1:1 of a smaller photo on a high-DPI screen")
+    page.evaluate("""() => {
+        const back = document.getElementById('pPrev');
+        back.click();back.click();
+    }""")
+    expect(caption).to_contain_text("DSC00002.JPG")
+    page.locator(".roll button").last.click()
+    expect(caption).to_contain_text("DSC00004.JPG")
+    assert "thumb:4" not in thumbs, "Decoded the same capture twice"
+    print("PASS rapid navigation and reuse of the active JPEG")
     page.keyboard.press("p")
     page.keyboard.press("5")
     page.keyboard.press("ArrowLeft")
