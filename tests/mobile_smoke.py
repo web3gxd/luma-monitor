@@ -81,6 +81,83 @@ def swipe(session, start, end):
         session.send("Input.dispatchTouchEvent", {"type":action,"touchPoints":points})
 
 
+def focus_gestures(browser, origin):
+    page = browser.new_page(viewport={"width": 923, "height": 411}, is_mobile=True, has_touch=True)
+    session = page.context.new_cdp_session(page)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("window.Android={awake(){},bright(){},cutouts(){return '[]'}}")
+    page.goto(origin)
+    page.wait_for_function("original.width>1")
+    box = page.evaluate("""() => {
+        source='usb';resetView();connected(true);
+        displayStatus({battery:85,rec:0,dest:17,photos:742,touch:1,settings:{}});
+        window.sent=[];request=async cmd=>{sent.push(cmd);return status;};
+        toggleSide(true);
+        return view.getBoundingClientRect().toJSON();
+    }""")
+    x, y = round(box["x"] + box["width"] * .35), round(box["y"] + box["height"] * .4)
+
+    def verify(case, expected=None):
+        calls = page.evaluate("sent.splice(0)")
+        if calls != (expected or []):
+            errors.append((case, calls))
+
+    page.touchscreen.tap(x, y)
+    expected = [round((x-box["x"])/box["width"]*639), round((y-box["y"])/box["height"]*479)]
+    verify("tap", ["tap:%d:%d" % tuple(expected)])
+    page.mouse.click(x, y, button="right")
+    verify("right click")
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x+92, y)
+    page.mouse.move(x, y)
+    page.mouse.up()
+    verify("drag then return")
+    fingers = [{"x": x, "y": y, "id": 0}, {"x": x+90, "y": y, "id": 1}]
+    for action, points in [("touchStart", fingers), ("touchEnd", [])]:
+        session.send("Input.dispatchTouchEvent", {"type": action, "touchPoints": points})
+    verify("two fingers")
+    swipe(session, 100, 265)
+    assert page.evaluate("locked")
+    page.touchscreen.tap(x, y)
+    swipe(session, 265, 100)
+    assert not page.evaluate("locked")
+    verify("clean")
+    page.evaluate("hint('No frames')")
+    page.touchscreen.tap(x, y)
+    verify("no signal")
+    page.evaluate("""() => {
+        resetView();$('zoom').click();
+        Object.assign(opt,{safe:true,crop:true,safeSize:80,flip:true});
+        repaint(true);
+    }""")
+    page.touchscreen.tap(x, y)
+    u, v = (x-box["x"])/box["width"], (y-box["y"])/box["height"]
+    verify("mirrored crop", [f"tap:{round((.5+(.5-u)/2.5)*639)}:{round((.5+(v-.5)/2.5)*479)}"])
+    page.evaluate("() => {window.latest=null;request=()=>new Promise(r=>latest=r);}")
+    page.touchscreen.tap(x, y)
+    delayed = page.evaluate("""async () => {
+        if(!latest)throw Error('Missing focus request');
+        $('zoom').click();latest({});await Promise.resolve();
+        latest=null;return !!afPoint;
+    }""")
+    if delayed:
+        errors.append("focus after changing magnification")
+    page.touchscreen.tap(x, y)
+    stale = page.evaluate("""async () => {
+        if(!latest)throw Error('Missing focus request');
+        version++;connected(false);source='demo';resetView();
+        latest({});await Promise.resolve();
+        return [!!afPoint,$('zoom').getAttribute('aria-pressed')];
+    }""")
+    if stale != [False, "false"]:
+        errors.append(("after source change", stale))
+    assert not errors, errors
+    print("PASS tap focus, mirrored crop, gestures, stale replies and zoom reset", flush=True)
+    page.close()
+
+
 def layouts(browser, origin):
     page = browser.new_page(viewport={"width":876, "height":412}, is_mobile=True, has_touch=True)
     session = page.context.new_cdp_session(page)
@@ -145,5 +222,6 @@ def layouts(browser, origin):
 if __name__ == "__main__":
     with static_site() as origin, sync_playwright() as pw:
         with pw.chromium.launch(args=["--enable-unsafe-swiftshader"]) as browser:
+            focus_gestures(browser, origin)
             layouts(browser, origin)
             connected_layouts(browser,origin)

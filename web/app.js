@@ -204,6 +204,7 @@ action('measure',()=>{
 const controls=[...document.querySelectorAll('#settings input, #settings select, #plot, #plot2')];
 const check={log:'useLog',limits:'useLimits',zebra:'useZebra',peak:'usePeak',false:'useFalse',grid:'useGrid',lut:'useLut'};
 function refreshOptions(commit=true) {
+    afPoint=null;
     const awake=opt.awake;
     controls.forEach(el=>opt[el.id]=el.type==='checkbox'?el.checked:el.value);
     for(const [name,id] of Object.entries(check)) {
@@ -513,8 +514,9 @@ function localControls() {
 }
 function resetView() {
     zoom=1;cx=cy=.5;frozen=false;
+    drag=afPoint=null;pointer=[.5,.5];
     resetCompare();
-    pressed('freeze',false);
+    pressed('freeze',false);pressed('zoom',false);
     $('zoom').lastChild.textContent='1×';
     sourceBadge();
     $('player').hidden=source!=='file';
@@ -535,7 +537,7 @@ action('full',async()=>document.fullscreenElement?document.exitFullscreen():docu
 function setLock(state) {
     locked=state;document.body.classList.toggle('clean',state);
     $('unlock').hidden=!locked||mobile;
-    if(state){$('toast').hidden=true;drag=null;}
+    if(state){$('toast').hidden=true;drag=afPoint=null;}
     repaint(true);
 }
 action('lock',()=>setLock(true));action('unlock',()=>setLock(false));
@@ -550,11 +552,12 @@ function handleBack() {
     return true;
 }
 action('zoom',()=>{
-    zoom=zoom===1?2:zoom===2?4:1;cx=cy=.5;
+    zoom=zoom===1?2:zoom===2?4:1;cx=cy=.5;drag=afPoint=null;
     $('zoom').lastChild.textContent=zoom+'×'; pressed('zoom',zoom!==1); repaint();
 });
 action('inspect',()=>{inspector=!inspector;pressed('inspect',inspector);guides();});
 action('freeze',()=>{
+    drag=afPoint=null;
     frozen=!frozen;pressed('freeze',frozen);
     if(frozen)repaint(true);
     else resumeFrames();
@@ -572,16 +575,20 @@ function position(e) {
     const box=view.getBoundingClientRect();
     return [(e.clientX-box.left)/box.width,(e.clientY-box.top)/box.height].map(n=>Math.max(0,Math.min(1,n)));
 }
+const canFocus=()=>online&&!sleeping&&!locked&&!compare&&!inspector&&!frozen&&$('warning').hidden;
+const moved=(e,d)=>Math.hypot(e.clientX-d.left,e.clientY-d.top)>8;
 view.onpointerdown=e=>{
-    if(locked)return;
+    if(locked||!e.isPrimary||e.button!==0){drag=null;return;}
     view.setPointerCapture(e.pointerId);
     pointer=position(e);
-    drag={x:pointer[0],y:pointer[1],cx,cy};
+    afPoint=null;
+    drag={x:pointer[0],y:pointer[1],cx,cy,id:e.pointerId,left:e.clientX,top:e.clientY,tap:canFocus()};
     if(compare)divide=pointer[0];
     guides();
 };
 view.onpointermove=e=>{
-    if(!drag)return;
+    if(drag?.id!==e.pointerId)return;
+    if(drag.tap&&moved(e,drag))drag.tap=false;
     pointer=position(e);
     if(compare)divide=pointer[0];
     else if(zoom>1&&!inspector) {
@@ -594,14 +601,20 @@ view.onpointermove=e=>{
 };
 view.onpointercancel=()=>{drag=null;};
 view.onpointerup=async e=>{
+    if(drag?.id!==e.pointerId)return;
     const d=drag;drag=null;
-    if(!d||!online||compare||inspector||frozen||Math.hypot(d.x-pointer[0],d.y-pointer[1])>.015)return;
+    if(!d.tap||moved(e,d)||!canFocus())return;
+    pointer=position(e);
     const [x,y]=sourcePoint(...pointer);
+    // Keep an acknowledgement tied to the exact view that requested it.
+    const point=afPoint={x:pointer[0],y:pointer[1],until:0};
+    const current=()=>afPoint===point&&canFocus();
     try {
-        await request('tap:'+Math.round(x*639)+':'+Math.round(y*479));
-        afPoint={x:pointer[0],y:pointer[1],until:Date.now()+1400}; guides();
-        setTimeout(guides,1500);
-    }catch(error){notify(error.message);}
+        const reply=await request('tap:'+Math.round(x*639)+':'+Math.round(y*479));
+        if(!current()||reply?.online===false)return;
+        point.until=Date.now()+1400;guides();
+        setTimeout(()=>{if(afPoint===point){afPoint=null;guides();}},1500);
+    }catch(error){if(current())notify(error.message);}
 };
 if(mobile) {
     $('layout').hidden=$('phoneMenu').hidden=$('clean').hidden=false;
@@ -648,6 +661,7 @@ if(mobile) {
     $('layout').onclick=nextLayout;
     let start=null;
     stage.addEventListener('pointerdown',e=>{
+        if(!e.isPrimary||e.button!==0){start=drag=null;return;}
         if(!e.target.closest('#player'))start={x:e.clientX,y:e.clientY,id:e.pointerId};
     },true);
     stage.addEventListener('pointercancel',()=>{start=null;},true);
@@ -841,6 +855,8 @@ action('source',()=>{savedCameras();modal('sources','Источник сигна
 action('media',()=>modal('files','Медиа'));
 function hint(text,label='НЕТ СИГНАЛА') {
     if(!$('warning').hidden&&$('warning').textContent===text)return;
+    drag=null;
+    if(afPoint){afPoint=null;guides();}
     $('badge').textContent=label;
     $('warning').textContent=text;
     $('warning').hidden=false;
@@ -1307,6 +1323,8 @@ function visibility(){
     if(pause===sleeping)return;
     sleeping=pause;
     if(sleeping){
+        drag=null;
+        if(afPoint){afPoint=null;guides();}
         endMeasurement();meterVersion++;clearTimeout(pollTimer);clearTimeout(signalTimer);videoRequest=null;
         stopLocal();
         resumeFile=source==='file'&&!video.paused;
