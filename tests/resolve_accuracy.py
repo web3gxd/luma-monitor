@@ -64,11 +64,13 @@ def compare(output, expected):
     err = np.abs(output - expected)
     for name, part in (("gray", err[:1920]), ("pivot", err[1920:3840]), ("colors", err[3840:])):
         print(f"{name}: MAE {part.mean():.3f}, p95 {np.percentile(part, 95):.3f}, max {part.max():.3f}")
-    print("Color patches with a channel error above 2:", np.count_nonzero(err[3840:].max(axis=1) > 2))
+    outliers = np.count_nonzero(err[3840:].max(axis=1) > 2)
+    print("Color patches with a channel error above 2:", outliers)
     assert np.max(np.ptp(output[:3840], axis=1)) <= 1, "Tint on a neutral ramp"
     assert np.min(np.diff(output[:1920], axis=0)) >= -1, "Non-monotone grayscale"
     assert err[:3840].mean() < 0.7 and err[:3840].max() < 3
-    assert err[3840:].mean() < 0.7 and np.percentile(err[3840:], 95) < 2 and err[3840:].max() < 10
+    assert err[3840:].mean() < 0.4 and np.percentile(err[3840:], 95) < 1.5
+    assert err[3840:].max() < 6.5 and outliers <= 21
 
 
 if __name__ == "__main__":

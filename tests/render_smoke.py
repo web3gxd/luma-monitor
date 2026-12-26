@@ -63,6 +63,22 @@ PROBE = r"""async () => {
     }
     report.falseColor=wrong.length===0||wrong.slice(0,12);
     opt.false=false;
+    const codes=resolveBytes(), table=resolveTable();
+    const wrongNode=table.findIndex((v,i)=>!Number.isFinite(v)||
+        Math.round(255*Math.max(0,Math.min(1,v)))!==codes[i]);
+    report.resolveNodes=table.length===35937*3 && (wrongNode<0 || ['mismatch',wrongNode]);
+    opt.log=true;opt.curve='resolve';
+    // Independent green patch in the numeric Resolve export maps to [0,244.58,154.05].
+    fill(83,205,143);
+    const green=pixel();
+    report.resolveEdge=(green[0]<=2&&Math.abs(green[1]-245)<=2&&Math.abs(green[2]-154)<=2)||green;
+    // A user LUT with negative domain must see clipped RGB, including on the GPU.
+    lut=parseCube('LUT_3D_SIZE 2\nDOMAIN_MIN -0.5 0 0\nDOMAIN_MAX 0.5 1 1\n'+'0 0 0\n1 0 0\n'.repeat(4));
+    opt.lut=true;opt.amount=100;
+    fill(80,175,183);
+    const combined=pixel();
+    report.resolveClip=Math.abs(combined[0]-128)<=1||combined;
+    opt.log=opt.lut=false;lut=null;
     if(!gpu)return report;
     await next();
     source='usb';resetView();

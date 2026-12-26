@@ -114,9 +114,7 @@ function monitorGpu(canvas) {
         const look=opt.log?(opt.curve==='resolve'?3:opt.curve==='linear'?2:1):0;
         if(look===3 && !resolveReady){
             gl.activeTexture(gl.TEXTURE5);
-            gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
-            gl.texImage3D(gl.TEXTURE_3D,0,gl.RGB8,33,33,33,0,gl.RGB,gl.UNSIGNED_BYTE,resolveBytes());
-            gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+            gl.texImage3D(gl.TEXTURE_3D,0,gl.RGB16F,33,33,33,0,gl.RGB,gl.FLOAT,resolveTable());
             resolveReady=true;
         }
         const amount=opt.lut&&cube?opt.amount/100:0;

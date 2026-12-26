@@ -25,7 +25,7 @@ void main() {
     if(screenFlip<0)pos.x=size.x-1-pos.x;
     vec3 rgb=texelFetch(inputTex,pos,0).rgb;
     if(profile==3){
-        rgb=texture(resolveTex,(rgb*32.+.5)/33.).rgb;
+        rgb=clamp(texture(resolveTex,(rgb*32.+.5)/33.).rgb,0.,1.);
     }else if(profile!=0){
         const vec3 p=vec3(.335);
         if(profile==1){

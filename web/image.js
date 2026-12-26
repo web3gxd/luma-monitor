@@ -75,10 +75,37 @@ const contrastTables=['soft','linear'].map(mode=>Float32Array.from({length:256},
     if(mode==='linear')return (x-p)*1.3+p;
     return x<=p ? p*(x/p)**1.3 : 1-(1-p)*((1-x)/(1-p))**1.3;
 }));
+// Extend only the first clipped sample per channel. Interpolation reaches the
+// clipping point inside a cell, while each measured node still clamps to its RGB8 value.
+function resolveTable() {
+    const bytes=resolveBytes(), table=new Float32Array(bytes.length), strides=[3,99,3267];
+    for(let i=0;i<bytes.length;i++) {
+        const v=bytes[i];
+        table[i]=v/255;
+        if(v!==0 && v!==255)continue;
+        const node=(i/3)|0,r=node%33,g=((node/33)|0)%33,b=(node/1089)|0;
+        if(Math.max(r,g,b)-Math.min(r,g,b)<=1)continue; // Preserve the neutral ramp.
+        const stride=strides[i%3], pos=((i/stride)|0)%33;
+        const span=v?pos:32-pos;
+        if(span<2)continue;
+        const step=v?-stride:stride;
+        const first=Math.abs(bytes[i+step]-v), second=Math.abs(bytes[i+2*step]-v);
+        if(!first || second<=first || second===255)continue;
+        let edge=2*first-second;
+        if(span>=3) {
+            const third=Math.abs(bytes[i+3*step]-v);
+            if(third>second && third<255)edge+=first-2*second+third;
+        }
+        const extra=Math.max(0,Math.min(-edge,(second-first)*.5));
+        table[i]=v?1+extra/255:-extra/255;
+    }
+    return table;
+}
+
 let resolveCpu;
 function applyLook(data,opt,cube) {
     if(opt.log && opt.curve==='resolve') {
-        resolveCpu??=prepareCube(33,Float32Array.from(resolveBytes(),v=>v/255),[0,0,0],[1,1,1]);
+        resolveCpu??=prepareCube(33,resolveTable(),[0,0,0],[1,1,1]);
         mapLut(data,resolveCpu,1);
     } else if(opt.log) {
         const table=contrastTables[opt.curve==='linear'?1:0];
