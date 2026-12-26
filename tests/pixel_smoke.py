@@ -1,0 +1,335 @@
+"""Opt-in Pixel benchmark. Isolated test APK, bundled scene, no camera or microphone."""
+import argparse
+from contextlib import ExitStack
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socketserver
+from struct import pack
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+
+from PIL import Image
+from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace
+import websocket
+
+import mock_sony
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = "dev.luma.monitor.pixelqa"
+JAVA = Path("android/src/main/java/dev/luma/monitor")
+ADB = Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb"
+
+
+def build(work, usb, recovery):
+    # Keep CDP, the simulated USB endpoint and localhost out of shipping sources.
+    for folder in ("android/src/main", "shared", "web"):
+        shutil.copytree(ROOT / folder, work / folder)
+    for name in ("build.gradle.kts", "settings.gradle.kts", "gradle.properties"):
+        shutil.copyfile(ROOT / "android" / name, work / "android" / name)
+
+    def replace(name, old, new):
+        path = work / name
+        text = path.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            raise RuntimeError(f"Check the test substitution in {name}")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+    replace("android/build.gradle.kts", 'applicationId = "dev.luma.monitor"', f'applicationId = "{PACKAGE}"')
+    manifest = "android/src/main/AndroidManifest.xml"
+    replace(manifest, 'android:label="LUMA Monitor"', 'android:label="LUMA QA"')
+    replace(manifest, 'android:name=".MainActivity"', 'android:name=".MainActivity" android:screenOrientation="landscape"')
+    replace(manifest, '<uses-permission android:name="android.permission.RECORD_AUDIO" />', '')
+    replace(JAVA / "MainActivity.java", '() -> AndroidUsb.open(getApplicationContext())',
+            '() -> { throw new java.io.IOException("USB disabled during test"); }')
+    replace(JAVA / "MainActivity.java", "web.loadUrl(LocalPage.HOME);",
+            "WebView.setWebContentsDebuggingEnabled(true); web.loadUrl(LocalPage.HOME);")
+    replace(JAVA / "AndroidBridge.java", "private boolean written;", """private boolean written;
+        @JavascriptInterface public String allocated() {
+            return android.os.Debug.getRuntimeStat("art.gc.bytes-allocated");
+        }
+        @JavascriptInterface public String collections() {
+            return android.os.Debug.getRuntimeStat("art.gc.gc-count");
+        }""")
+    if recovery:
+        replace(JAVA / "MainActivity.java", "private WebView web;", """private WebView web;
+            void stopTestRenderer(int delay) {
+                lifecycle.postDelayed(() -> {
+                    if (web != null && web.getWebViewRenderProcess() != null)
+                        web.getWebViewRenderProcess().terminate();
+                }, delay);
+            }""")
+        replace(JAVA / "AndroidBridge.java", "private boolean written;", """private boolean written;
+            @JavascriptInterface public void releaseQA(int delay) {
+                ((MainActivity) activity).stopTestRenderer(delay);
+            }""")
+    shared = Path("shared/dev/luma/monitor")
+    replace(shared / "Wifi.java", "ip.trim().isEmpty() ? discover() : privateAddress(ip.trim()), 15740",
+            '"127.0.0.1", 15740')
+    if usb:
+        shutil.copyfile(ROOT / "tests/fixtures/UsbReplay.java", work / JAVA / "UsbReplay.java")
+        replace(shared / "Monitor.java", "private int frameErrors;", "private int frameErrors; private UsbReplay replay;")
+        replace(shared / "Monitor.java", "T jpeg = capture.read(device);", """
+            if (replay == null) {
+                byte[] sample = device.frame();
+                if (sample == null) return null;
+                replay = new UsbReplay(sample);
+            }
+            T jpeg = capture.read(replay);""")
+    wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    subprocess.run([wrapper, "--max-workers=2", "-p", work / "android", "assembleRelease"], cwd=ROOT, check=True)
+    return work / "android/build/outputs/apk/release/android-release.apk"
+
+
+class Fixture(mock_sony.Camera):
+    opened = closed = controls = 0
+
+    def call(self, op, key, payload, frame):
+        if op == 0x1002:
+            Fixture.opened += 1
+        if op == 0x1003:
+            Fixture.closed += 1
+        if op in (0x9205, 0x9207):
+            Fixture.controls += 1
+        if op == 0x1009 and key == 0xffffc002:
+            time.sleep(.008)
+            return 0x2001, frame
+        return super().call(op, key, payload, frame)
+
+
+def start_fixture(stack):
+    with Image.open(ROOT / "web/teton.jpg") as photo, BytesIO() as data:
+        photo.crop((0, 66, 1280, 786)).resize((1024, 576)).save(data, "JPEG", quality=92)
+        jpeg = data.getvalue()
+    mock_sony.Camera = Fixture
+    server = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), mock_sony.Handler))
+    server.daemon_threads = True
+    server.frame = pack("<IIII", 16, len(jpeg), 0, 0) + jpeg
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return server.server_address[1]
+
+
+def power(path):
+    trace = Trace.FromString(path.read_bytes())
+    gpu, readings = set(), {}
+    for packet in trace.packet:
+        if not packet.HasField("power_rails"):
+            continue
+        for rail in packet.power_rails.rail_descriptor:
+            if rail.subsys_name == "GPU":
+                gpu.add(rail.index)
+        for sample in packet.power_rails.energy_data:
+            readings.setdefault(sample.index, []).append(sample)
+    watts = {}
+    for index, values in readings.items():
+        a, b = values[0], values[-1]
+        if b.timestamp_ms > a.timestamp_ms and b.energy >= a.energy:
+            watts[index] = (b.energy-a.energy)/(b.timestamp_ms-a.timestamp_ms)
+    return dict(gpu_mW=round(sum(watts[i] for i in gpu), 1) if gpu and gpu <= watts.keys() else None,
+                all_rails_mW=round(sum(watts.values())) if watts else None)
+
+
+class Pixel:
+    def __init__(self, serial):
+        self.serial = serial
+
+    def adb(self, *args, timeout=40):
+        result = subprocess.run([ADB, "-s", self.serial, *args], capture_output=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(f"ADB failed during {args[0]} ({result.returncode})")
+        return result.stdout.decode().strip()
+
+    def shell(self, cmd, timeout=40):
+        return self.adb("shell", cmd, timeout=timeout)
+
+    def guard(self, home=False):
+        focus = self.shell("dumpsys window | grep mCurrentFocus")
+        allowed = ("nexuslauncher", "launcher3") if home else (PACKAGE,)
+        if not any(name in focus for name in allowed):
+            raise RuntimeError("Not at launcher" if home else "Test app lost focus")
+        if int(self.shell("dumpsys battery | grep temperature:").split(":")[1]) > 380:
+            raise RuntimeError("Battery temperature above 38 °C")
+
+    def attach(self, apk, port, stack):
+        self.guard(home=True)
+        if self.shell("pm list packages " + PACKAGE):
+            raise RuntimeError("QA package already exists, leaving it untouched")
+        if "Success" not in self.adb("install", str(apk)):
+            raise RuntimeError("QA install failed")
+        stack.callback(self.remove)
+        self.adb("reverse", "--no-rebind", "tcp:15740", f"tcp:{port}")
+        stack.callback(self.adb, "reverse", "--remove", "tcp:15740")
+        self.guard(home=True)
+        self.launch()
+        pid = int(self.shell("pidof " + PACKAGE))
+        local = int(self.adb("forward", "tcp:0", f"localabstract:webview_devtools_remote_{pid}"))
+        stack.callback(self.adb, "forward", "--remove", f"tcp:{local}")
+        self.local = local
+        self.open_page(stack)
+        self.ticks = int(self.shell("getconf CLK_TCK"))
+        self.pids = [int(line.split()[1]) for line in self.shell("ps -A | grep " + PACKAGE).splitlines()]
+        assert pid in self.pids and len(self.pids) >= 2, "WebView process not identified"
+        self.js("connect('wifi').then(()=>true)")
+        time.sleep(2)
+        assert self.js("online&&original.width===1024&&!!previewPort&&!!gpu&&opt.curve==='resolve'")
+        self.js("""(()=>{
+            const push=feed,graphs=displayMeters,request=fetch,message=JpegPreview.onmessage;
+            window.times=[];window.shown=0;window.binary=0;window.fetched=0;
+            JpegPreview.onmessage=e=>{if(e.data.byteLength)binary++;message(e);};
+            window.fetch=(url,options)=>{if(url==='/frame')fetched++;return request(url,options);};
+            feed=(...args)=>{push(...args);times.push(performance.now());};
+            displayMeters=data=>{shown++;graphs(data);};
+            $('useLog').checked=$('usePeak').checked=true;
+            $('plot').value='wave';refreshOptions();toggleSide(false);
+            return true;
+        })()""")
+
+    def launch(self):
+        self.shell("am start -W -f 0x10200000 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                   "-n " + PACKAGE + "/dev.luma.monitor.MainActivity")
+        time.sleep(2)
+        self.guard()
+
+    def open_page(self, stack):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.local}/json", timeout=5) as response:
+            tabs = json.load(response)
+        debug = next(t["webSocketDebuggerUrl"] for t in tabs if t["url"] == "https://app.local/index.html")
+        self.socket = websocket.create_connection(debug, suppress_origin=True, timeout=15)
+        stack.callback(self.socket.close)
+
+    def recovery(self, mode, stack):
+        self.guard()
+        pid = self.shell("pidof " + PACKAGE)
+        assert int(self.shell("getprop ro.build.version.sdk")) >= 29
+        assert self.js("online&&!!gpu&&opt.peak&&opt.log")
+        assert Fixture.opened == 1 and Fixture.controls == 0
+        # The QA build owns exactly one WebView. Only its renderer is terminated.
+        if mode == "background":
+            self.js("Android.releaseQA(2400);true")
+            self.shell("input keyevent KEYCODE_HOME")
+            time.sleep(4)
+            self.guard(home=True)
+            assert Fixture.closed == 1, "The session survived renderer loss"
+            self.launch()
+        else:
+            self.js("Android.releaseQA(300);true")
+            time.sleep(3)
+            self.guard()
+        assert self.shell("pidof " + PACKAGE) == pid
+        self.open_page(stack)
+        assert self.js("!online&&source==='demo'&&!!gpu&&opt.peak&&opt.log&&!!previewPort")
+        assert (Fixture.opened, Fixture.closed, Fixture.controls) == (1, 1, 0)
+        self.js("connect('wifi').then(()=>true)")
+        time.sleep(2)
+        assert self.js("online&&original.width===1024&&performance.now()-frameTime<400&&!gpu.gl.getError()")
+        assert (Fixture.opened, Fixture.closed, Fixture.controls) == (2, 1, 0)
+        print("PASS", mode, "renderer recovery, settings, manual reconnect and no control replay", flush=True)
+        self.guard()
+        self.js("Android.releaseQA(300);true")
+        time.sleep(3)
+        self.guard(home=True)
+        assert (Fixture.opened, Fixture.closed, Fixture.controls) == (2, 2, 0)
+        print("PASS second renderer loss stopped without a restart loop", flush=True)
+
+    def remove(self):
+        if "Success" not in self.adb("uninstall", PACKAGE):
+            raise RuntimeError("Could not remove temporary test package")
+        print("PASS temporary package removed", flush=True)
+
+    def js(self, expression):
+        self.socket.send(json.dumps(dict(id=1, method="Runtime.evaluate",
+                                         params=dict(expression=expression, returnByValue=True, awaitPromise=True))))
+        while True:
+            response = json.loads(self.socket.recv())
+            if response.get("id") == 1:
+                result = response["result"]
+                if "exceptionDetails" in result:
+                    raise RuntimeError(result["exceptionDetails"]["text"])
+                return result["result"].get("value")
+
+    def cpu(self):
+        paths = " ".join(f"/proc/{pid}/stat" for pid in self.pids)
+        lines = self.shell("cat /proc/uptime " + paths).splitlines()
+        ticks = sum(sum(map(int, x.rsplit(")", 1)[1].split()[11:13])) for x in lines[1:])
+        return float(lines[0].split()[0]), ticks/self.ticks
+
+    def sample(self, profile, direct, seconds, work):
+        self.guard()
+        self.js("$('freeze').click();true")
+        time.sleep(.3)
+        assert self.js("frozen&&!acceptPreview")
+        self.js("previewPort=" + ("JpegPreview" if direct else "null") +
+                ";$('performance').value=" + json.dumps(profile) + ";refreshOptions();$('freeze').click();true")
+        time.sleep(2)
+        key = "luma-" + secrets.token_hex(8)
+        config = "/data/misc/perfetto-configs/" + key + ".cfg"
+        trace = "/data/misc/perfetto-traces/" + key + ".pb"
+        (work / "power.cfg").write_text("""
+            buffers: { size_kb: 4096 fill_policy: RING_BUFFER }
+            data_sources: { config {
+                name: "android.power"
+                android_power_config { battery_poll_ms: 500 collect_power_rails: true }
+            } }
+            duration_ms: """ + str(1000 * seconds), encoding="ascii")
+        self.adb("push", str(work / "power.cfg"), config)
+        try:
+            allocated, gc = self.js("times=[];binary=fetched=shown=0;[+Android.allocated(),+Android.collections()]")
+            t0, c0 = self.cpu()
+            self.shell("perfetto --txt -c " + config + " -o " + trace, seconds+20)
+            t1, c1 = self.cpu()
+            times, graphs, binary, fetched, after, end_gc = self.js(
+                "[times,shown,binary,fetched,+Android.allocated(),+Android.collections()]")
+            self.adb("pull", trace, str(work / "power.pb"))
+        finally:
+            self.shell("rm -f " + config + " " + trace)
+        self.guard()
+        assert self.js("online&&opt.peak&&opt.log&&!gpu.gl.getError()&&$('warning').hidden")
+        assert self.js("!!previewPort") == direct and len(times) > 2 and graphs > 0
+        # A decoder failure can silently force fetch even if the native port still exists.
+        delivered, unexpected = (binary, fetched) if direct else (fetched, binary)
+        assert unexpected == 0 and abs(delivered-len(times)) <= 2, (binary, fetched, len(times))
+        gaps = sorted(y-x for x, y in zip(times, times[1:]))
+        print(json.dumps(dict(profile=profile, route="binary" if direct else "fetch", frames=len(times), graphs=graphs,
+                              fps=round(1000*len(gaps)/(times[-1]-times[0]), 2), p95_ms=round(gaps[int(.95*len(gaps))], 2),
+                              cores=round((c1-c0)/(t1-t0), 3), java_bytes_per_frame=round((after-allocated)/len(times)),
+                              java_gc=end_gc-gc, received=delivered, **power(work/"power.pb"))), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True, help="Explicit ADB target. Leave the test phone on its launcher.")
+    parser.add_argument("--usb-replay", action="store_true", help="Replay PTP containers through UsbPtp")
+    parser.add_argument("--compare", action="store_true", help="Measure the old route too, then repeat in reverse order")
+    parser.add_argument("--profiles", nargs="+", choices=("light", "medium", "high"), default=["medium"])
+    parser.add_argument("--recovery", choices=("foreground", "background"),
+                        help="After sampling, terminate only the QA WebView to exercise recovery (Android 10+)")
+    parser.add_argument("--seconds", type=int, default=15)
+    args = parser.parse_args()
+    if not __debug__ or not 5 <= args.seconds <= 60:
+        parser.error("Leave assertions enabled and select a 5–60 second sample")
+    phone = Pixel(args.serial)
+    phone.guard(home=True)
+    (ROOT / "build").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT/"build", prefix="pixel-") as directory, ExitStack() as cleanup:
+        work = Path(directory)
+        apk = build(work, args.usb_replay, args.recovery)
+        phone.attach(apk, start_fixture(cleanup), cleanup)
+        runs = [(profile, True) for profile in args.profiles]
+        if args.compare:
+            runs = [(profile, route) for profile in args.profiles for route in (True, False)]
+            runs += runs[::-1]
+        print("Simulated USB packets" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
+        for profile, direct in runs:
+            phone.sample(profile, direct, args.seconds, work)
+        if args.recovery:
+            phone.recovery(args.recovery, cleanup)
+        else:
+            phone.js("demo().then(()=>true)")

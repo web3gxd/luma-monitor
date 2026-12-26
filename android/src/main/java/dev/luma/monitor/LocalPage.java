@@ -2,6 +2,7 @@ package dev.luma.monitor;
 
 import android.content.res.AssetManager;
 import android.net.Uri;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -13,6 +14,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Consumer;
 
 final class LocalPage extends WebViewClient {
     static final String HOME = "https://app.local/index.html";
@@ -20,7 +22,10 @@ final class LocalPage extends WebViewClient {
     private final AssetManager assets;
     private final Map<String, String> headers = new HashMap<>();
 
-    LocalPage(Monitor monitor, AssetManager assets) {
+    private final Consumer<WebView> onRendererGone;
+
+    LocalPage(Monitor monitor, AssetManager assets, Consumer<WebView> onRendererGone) {
+        this.onRendererGone = onRendererGone;
         this.monitor = monitor;
         this.assets = assets;
         headers.put("Cache-Control", "no-store");
@@ -28,6 +33,11 @@ final class LocalPage extends WebViewClient {
         headers.put("Content-Security-Policy", "default-src 'none'; script-src 'self'; " +
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; " +
             "connect-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'none'");
+    }
+
+    @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        onRendererGone.accept(view);
+        return true;
     }
 
     static boolean local(Uri uri) {

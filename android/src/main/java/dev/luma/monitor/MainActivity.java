@@ -28,6 +28,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
 import androidx.webkit.WebViewCompat;
@@ -46,6 +47,8 @@ public final class MainActivity extends Activity {
     private PermissionRequest microphone;
     private boolean backPending;
     private boolean previewPending;
+    private boolean started;
+    private static long lastRecovery;
     private static final long GRACE_MS = 10_000;
     private final Handler lifecycle = new Handler(Looper.getMainLooper());
     private long expireAt;
@@ -115,7 +118,7 @@ public final class MainActivity extends Activity {
             if (!value.equals(bridge.cutouts()) || radius != bridge.radius()) {
                 bridge.cornerRadius = radius;
                 bridge.displayCutouts = value;
-                web.evaluateJavascript("window.adjustCutout?.()", null);
+                if (web != null) web.evaluateJavascript("window.adjustCutout?.()", null);
             }
             return insets;
         });
@@ -126,7 +129,7 @@ public final class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setDomStorageEnabled(true);
         settings.setJavaScriptEnabled(true);
-        web.setWebViewClient(new LocalPage(monitor, getAssets()));
+        web.setWebViewClient(new LocalPage(monitor, getAssets(), this::rendererGone));
         web.setWebChromeClient(new Chrome());
         web.addJavascriptInterface(bridge, "Android");
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
@@ -157,11 +160,11 @@ public final class MainActivity extends Activity {
     }
 
     private void handleBack() {
-        if (backPending || isDestroyed()) return;
+        if (backPending || web == null || isDestroyed()) return;
         backPending = true;
         web.evaluateJavascript("window.handleBack?.() === true", result -> {
             backPending = false;
-            if (!"true".equals(result) && !isDestroyed() && hasWindowFocus()) moveTaskToBack(true);
+            if (web != null && !"true".equals(result) && !isDestroyed() && hasWindowFocus()) moveTaskToBack(true);
         });
     }
 
@@ -237,6 +240,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         super.onStop();
+        started = false;
+        if (web == null) return;
         monitor.visible(false);
         expireAt = SystemClock.elapsedRealtime() + GRACE_MS;
         lifecycle.postDelayed(expire, GRACE_MS);
@@ -244,6 +249,11 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        started = true;
+        if (web == null) {
+            recoverScreen();
+            return;
+        }
         lifecycle.removeCallbacks(expire);
         // Handler timeouts stop during deep sleep. Don't wake the phone up to age a session.
         if (expireAt != 0 && SystemClock.elapsedRealtime() >= expireAt) expire.run();
@@ -251,19 +261,53 @@ public final class MainActivity extends Activity {
         monitor.visible(true);
     }
 
-    @Override protected void onDestroy() {
+    private void rendererGone(WebView lost) {
+        if (lost != web) return;
+        // Never call a chooser, permission callback or JS interface of a dead renderer.
+        chooser = null;
+        microphone = null;
+        releaseScreen();
+        if (started) recoverScreen();
+    }
+
+    private void recoverScreen() {
+        if (isFinishing() || isDestroyed()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (lastRecovery != 0 && now - lastRecovery < 30_000) {
+            Toast.makeText(getApplicationContext(), "Повторный сбой просмотра. Проверь запись на Sony.",
+                Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        lastRecovery = now;
+        Toast.makeText(getApplicationContext(), "Сбой просмотра. Проверь запись на Sony и подключись заново.",
+            Toast.LENGTH_LONG).show();
+        // Start on the demo. No camera or recording commands are replayed.
+        recreate();
+    }
+
+    private void releaseScreen() {
         lifecycle.removeCallbacks(expire);
-        networks.unregisterNetworkCallback(wifi);
-        networks.bindProcessToNetwork(null);
-        if (chooser != null) chooser.onReceiveValue(null);
-        if (microphone != null) microphone.deny();
-        web.removeJavascriptInterface("Android");
-        ((FrameLayout) web.getParent()).removeView(web);
-        web.destroy();
+        monitor.visible(false);
+        WebView old = web;
+        web = null;
+        if (old.getParent() instanceof FrameLayout parent) parent.removeView(old);
+        old.destroy();
         new Thread(() -> {
             bridge.cancel();
             monitor.close();
         }, "Close Sony").start();
+    }
+
+    @Override protected void onDestroy() {
+        networks.unregisterNetworkCallback(wifi);
+        networks.bindProcessToNetwork(null);
+        if (web != null) {
+            if (chooser != null) chooser.onReceiveValue(null);
+            if (microphone != null) microphone.deny();
+            web.removeJavascriptInterface("Android");
+            releaseScreen();
+        }
         super.onDestroy();
     }
 }
