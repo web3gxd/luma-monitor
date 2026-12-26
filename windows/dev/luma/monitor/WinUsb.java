@@ -23,15 +23,20 @@ public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoRead
     private static native int escape(long device, ByteBuffer in, int size, ByteBuffer out) throws IOException;
     private static native void release(long device);
 
-    public WinUsb() throws IOException {
+    static void loadLibrary() throws IOException {
         try {
             Path source = Path.of(WinUsb.class.getProtectionDomain().getCodeSource().getLocation().toURI());
             if (Files.isDirectory(source)) System.loadLibrary("lumawia");
             else System.load(source.resolveSibling("lumawia.dll").toString());
-            device = openDevice();
         } catch (UnsatisfiedLinkError | URISyntaxException error) {
             throw new IOException("Не удалось загрузить lumawia.dll для Windows x64", error);
         }
+    }
+
+    public WinUsb() throws IOException {
+        loadLibrary();
+        try { device = openDevice(); }
+        catch (UnsatisfiedLinkError error) { throw new IOException("Несовместимая версия lumawia.dll", error); }
         if (device == 0) {
             throw new IOException("Windows не видит ZV-E10. Включи PC Remote → USB, проверь кабель и закрой Imaging Edge.");
         }

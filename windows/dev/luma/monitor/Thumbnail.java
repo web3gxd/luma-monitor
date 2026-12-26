@@ -2,6 +2,7 @@ package dev.luma.monitor;
 
 import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -11,21 +12,44 @@ import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.metadata.IIOMetadataNode;
 import javax.imageio.stream.FileImageInputStream;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
 
 /** Subsample the JPEG first. Rotate only the small preview and copy no metadata into it. */
 final class Thumbnail {
+    private static native boolean scale(String path, int width, int height, byte[] output);
+
+    private static BufferedImage scaled(Path file, ImageReader decoder) throws IOException {
+        int width = decoder.getWidth(0), height = decoder.getHeight(0);
+        int edge = Math.max(width, height);
+        if (edge > 180) {
+            int w = Math.max(1, Math.round(width * 180f / edge));
+            int h = Math.max(1, Math.round(height * 180f / edge));
+            var image = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
+            try {
+                WinUsb.loadLibrary();
+                if (scale(file.toString(), w, h, ((DataBufferByte) image.getRaster().getDataBuffer()).getData()))
+                    return image;
+            } catch (IOException | UnsatisfiedLinkError ignored) {
+                // Older or missing native library. Folder review still works with ImageIO.
+            }
+        }
+        int step = Math.max(1, edge / 180);
+        var settings = decoder.getDefaultReadParam();
+        settings.setSourceSubsampling(step, step, 0, 0);
+        return decoder.read(0, settings);
+    }
+
     static byte[] read(Path file) throws IOException {
         try (var in = new FileImageInputStream(file.toFile())) {
             var decoder = ImageIO.getImageReadersByFormatName("JPEG").next();
             try {
                 decoder.setInput(in, true, false);
-                int step = Math.max(1, Math.max(decoder.getWidth(0), decoder.getHeight(0)) / 180);
-                var settings = decoder.getDefaultReadParam();
-                settings.setSourceSubsampling(step, step, 0, 0);
                 int direction = orientation(decoder);
-                BufferedImage small = decoder.read(0, settings);
-                var bytes = new ByteArrayOutputStream();
-                ImageIO.write(orient(small, direction), "jpeg", bytes);
+                BufferedImage small = scaled(file, decoder);
+                var bytes = new ByteArrayOutputStream(8192);
+                try (var out = new MemoryCacheImageOutputStream(bytes)) {
+                    ImageIO.write(orient(small, direction), "jpeg", out);
+                }
                 return bytes.toByteArray();
             } finally { decoder.dispose(); }
         }
