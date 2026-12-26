@@ -127,12 +127,15 @@ final class AndroidUsb extends UsbPtp {
     }
 
     @Override public void close() {
-        if (pending != null) {
-            pending.cancel();
-            try { device.requestWait(100); } catch (TimeoutException ignored) {}
+        try {
+            if (pending != null) {
+                pending.cancel();
+                try { device.requestWait(100); } catch (TimeoutException ignored) {}
+            }
+            device.releaseInterface(ptp);
+        } finally {
+            try { device.close(); }
+            finally { if (pending != null) pending.close(); }
         }
-        device.releaseInterface(ptp);
-        device.close();
-        if (pending != null) pending.close();
     }
 }

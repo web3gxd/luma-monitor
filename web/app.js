@@ -938,6 +938,37 @@ function resumeFrames(){
     if(wakeFrames)wakeFrames();
     wakeFrames=null;
 }
+// Use one outstanding JPEG per WebView. A late reply after a timeout must
+// never appear in a later camera session, so retire the channel on failure.
+let previewPort=android&&window.JpegPreview, acceptPreview;
+if(previewPort)previewPort.onmessage=e=>acceptPreview?.(e.data);
+async function readLiveFrame(codec) {
+    if(codec&&previewPort) {
+        if(acceptPreview)return null;
+        const data=await new Promise(resolve=>{
+            const timeout=setTimeout(()=>acceptPreview?.(),4500);
+            acceptPreview=value=>{
+                clearTimeout(timeout);
+                acceptPreview=null;
+                resolve(value);
+            };
+            try {previewPort.postMessage('frame');}
+            catch {acceptPreview?.();}
+        });
+        if(data instanceof ArrayBuffer) {
+            if(!data.byteLength)return null;
+            const end=data.byteLength-4;
+            const n=end>=5?new DataView(data,end,4).getUint32(0,true):0;
+            if(n>=5&&n<=end)return new Uint8Array(data,0,n);
+        }
+        previewPort=null;
+        return null;
+    }
+    const res=await fetch('/frame',{headers,cache:'no-store'});
+    if(res.status===204)return null;
+    if(!res.ok)throw Error('Нет потока');
+    return codec?res.arrayBuffer():res.blob();
+}
 async function stream(v) {
     let bad=0,empty=0,next=0;
     let codec=android && typeof ImageDecoder==='function';
@@ -951,24 +982,21 @@ async function stream(v) {
             continue;
         }
         try{
-            const res=await fetch('/frame',{headers,cache:'no-store'});
+            const data=await readLiveFrame(codec);
             if(v!==version||sleeping||frozen||studio?.review)continue;
-            if(res.status===204){
+            if(!data){
                 const retry=opt.performance==='light'?24:12;
                 const wait=Math.min(250,retry<<Math.min(5,Math.max(0,empty++-2)));
                 await new Promise(r=>setTimeout(r,wait));
                 continue;
             }
-            if(!res.ok)throw Error('Нет потока');
-            const data=codec?await res.arrayBuffer():await res.blob();
-            if(v!==version||sleeping||frozen||studio?.review)continue;
             const received=sampleRun?performance.now():0;
             let img;
             if(codec){
                 // Hand off ownership of the JPEG. VideoFrame is released after drawImage.
                 let decoder;
                 try {
-                    decoder=new ImageDecoder({type:'image/jpeg',data,transfer:[data]});
+                    decoder=new ImageDecoder({type:'image/jpeg',data,transfer:[data.buffer||data]});
                     img=(await decoder.decode()).image;
                 } catch {
                     codec=false;

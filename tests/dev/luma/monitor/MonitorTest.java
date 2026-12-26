@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /** Synthetic SDIO descriptors and commands only. No USB manager, sockets or hardware. */
 public final class MonitorTest {
@@ -83,7 +85,8 @@ public final class MonitorTest {
         final List<Integer> phases = new ArrayList<>();
         String model = "ZV-E10";
         int dest = 1, recording = 0, touch = 1, shots = 10, frameError, rejectedRequests;
-        boolean closed;
+        boolean closed, detached;
+        byte[] image;
 
         private byte[] properties() {
             ByteBuffer b = bytes().putLong(11);
@@ -107,6 +110,7 @@ public final class MonitorTest {
 
         @Override public byte[] call(int op, byte[] out, int... params) throws IOException {
             check(!closed);
+            if (detached) throw new IllegalStateException("USB detached");
             switch (op) {
                 case 0x1001:
                     ByteBuffer device = bytes().position(31);
@@ -128,6 +132,7 @@ public final class MonitorTest {
                 case 0x1009:
                     check(params[0] == 0xffffc002);
                     if (frameError != 0) throw new PtpError(frameError);
+                    if (image != null) return image;
                     return new byte[]{8, 0, 0, 0, 7, 0, 0, 0, -1, -40, -1, 4, 3, -1, -39, 0};
                 case 0x9205: case 0x9207:
                     ByteBuffer data = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
@@ -141,6 +146,7 @@ public final class MonitorTest {
 
         @Override public void close() {
             closed = true;
+            if (detached) throw new IllegalStateException("Already detached");
         }
     }
 
@@ -200,9 +206,70 @@ public final class MonitorTest {
         }
     }
 
+    private static byte[] preview(Monitor monitor) throws Exception {
+        CompletableFuture<byte[]> result = new CompletableFuture<>();
+        monitor.requestFrame(result::complete);
+        return result.get(1, TimeUnit.SECONDS);
+    }
+
+    private static void asyncPreview() throws Exception {
+        FakeUsb fake = new FakeUsb();
+        Monitor monitor = new Monitor(() -> fake, UUID.randomUUID());
+        try (monitor) {
+            check(preview(monitor) == null);
+            check(monitor.command("usb").contains("\"online\":true"));
+            byte[] expected = monitor.frame();
+            byte[] first = preview(monitor);
+            checkMessage(first, expected);
+            java.util.Random random = new java.util.Random(709);
+            byte[] previous = null;
+            for (int length : new int[]{166782, 156000, 171234, 180220, 180221, 1000000, 7}) {
+                byte[] jpeg = fake.image = new byte[length];
+                random.nextBytes(jpeg);
+                jpeg[0] = jpeg[2] = jpeg[length-2] = -1;
+                jpeg[1] = -40;
+                jpeg[length-1] = -39;
+                byte[] packet = preview(monitor);
+                checkMessage(packet, jpeg);
+                if (length==156000 || length==171234 || length==180220) check(packet == previous);
+                previous = packet;
+            }
+            fake.image = null;
+            monitor.visible(false);
+            check(preview(monitor) == null);
+            monitor.visible(true);
+            fake.frameError = 0x2019;
+            for (int i = 0; i < 10; i++) check(preview(monitor) == null);
+            fake.frameError = 0;
+            checkMessage(preview(monitor), expected);
+            fake.frameError = 0x2002;
+            for (int i = 0; i < 5; i++) check(preview(monitor) == null);
+            check(fake.closed && fake.writes.isEmpty());
+        }
+        check(preview(monitor) == null);
+        FakeUsb unplugged = new FakeUsb();
+        try (Monitor app = new Monitor(() -> unplugged, UUID.randomUUID())) {
+            check(app.command("usb").contains("\"online\":true"));
+            unplugged.detached = true;
+            for (int i = 0; i < 5; i++) check(preview(app) == null);
+            check(unplugged.closed && app.command("status").contains("Live View"));
+            app.command("disconnect");
+            check(app.command("status").contains("\"online\":false"));
+        }
+    }
+
+    private static void checkMessage(byte[] packet, byte[] jpeg) {
+        int end = packet.length-4;
+        int length = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN).getInt(end);
+        check(length == jpeg.length && end >= length);
+        check(Arrays.equals(packet, 0, length, jpeg, 0, length));
+        for (int i=length; i<end; i++) check(packet[i]==0);
+    }
+
     public static void main(String[] args) throws Exception {
         parser();
         controls();
+        asyncPreview();
         System.out.println("Monitor synthetic SDIO OK");
     }
 }

@@ -158,6 +158,43 @@ PROBE = r"""async () => {
 }"""
 
 
+PREVIEW = r"""async failure => {
+    const report={};
+    let fetched=0, requested=0;
+    window.fetch=async (url,options)=>{
+        if(url!=='/frame'||options.cache!=='no-store')throw Error('wrong fallback');
+        fetched++;
+        return new Response(new Uint8Array([5,6,7]),{headers:{'Content-Type':'image/jpeg'}});
+    };
+    JpegPreview.postMessage=()=>requested++;
+    const a=readLiveFrame(true);
+    report.busy=await readLiveFrame(true)===null&&requested===1&&fetched===0;
+    const data=new Uint8Array([255,216,255,42,255,217,0,0,6,0,0,0]).buffer;
+    JpegPreview.onmessage({data});
+    const frame=await a;
+    report.direct=frame.buffer===data&&frame.byteOffset===0&&frame.byteLength===6&&frame[5]===217;
+    const b=readLiveFrame(true);
+    JpegPreview.onmessage({data:new ArrayBuffer(0)});
+    report.empty=await b===null&&fetched===0;
+    report.legacyDecoder=(await readLiveFrame(false)) instanceof Blob&&requested===2&&fetched===1;
+    const timer=window.setTimeout;
+    if(failure==='timeout')window.setTimeout=fn=>timer(fn,0);
+    JpegPreview.postMessage=()=>{
+        requested++;
+        if(failure==='throw')throw Error('bridge closed');
+        if(failure==='invalid')JpegPreview.onmessage({data:'invalid'});
+        if(failure==='size')JpegPreview.onmessage({data:new Uint8Array([255,216,255,42,255,217,17,0,0,0]).buffer});
+        if(failure==='short')JpegPreview.onmessage({data:new ArrayBuffer(3)});
+    };
+    report.fail=await readLiveFrame(true)===null;
+    window.setTimeout=timer;
+    JpegPreview.onmessage({data});
+    const fallback=await readLiveFrame(true);
+    report.fallback=requested===3&&fetched===2&&new Uint8Array(fallback)[0]===5;
+    return report;
+}"""
+
+
 if __name__ == "__main__":
     with static_site() as origin, sync_playwright() as pw:
         with pw.chromium.launch(args=["--disable-webgl"]) as browser:
@@ -172,3 +209,11 @@ if __name__ == "__main__":
                 print("PASS" if result is True else "FAIL", name, result, flush=True)
             assert not errors, errors
             assert all(value is True for value in results.values()), results
+            page.add_init_script("window.JpegPreview={}")
+            for failure in ("throw", "timeout", "invalid", "size", "short"):
+                page.reload()
+                page.wait_for_function("original.width>1")
+                results = page.evaluate(PREVIEW, failure)
+                assert all(value is True for value in results.values()), (failure, results)
+                print("PASS binary preview and fallback", failure, flush=True)
+            assert not errors, errors

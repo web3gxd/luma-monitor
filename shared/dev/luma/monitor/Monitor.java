@@ -6,12 +6,14 @@ import java.io.InputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
 public final class Monitor implements Closeable {
     public interface Usb { Transport open() throws IOException; }
@@ -33,6 +35,7 @@ public final class Monitor implements Closeable {
     private Properties props;
     private String lastError;
     private int frameErrors;
+    private byte[] previewMessage;
     private boolean plainStatus;
     private volatile boolean visible = true;
 
@@ -280,39 +283,73 @@ public final class Monitor implements Closeable {
     }
 
     InputStream frameStream() {
-        return capture(camera -> {
-            if (camera instanceof PreviewSource source) return source.frameStream();
-            byte[] data = camera.frame();
-            return data == null ? null : new ByteArrayInputStream(data);
-        });
+        return capture(Monitor::openJpeg);
+    }
+
+    private static InputStream openJpeg(Transport camera) throws IOException {
+        if (camera instanceof PreviewSource source) return source.frameStream();
+        byte[] data = camera.frame();
+        return data == null ? null : new ByteArrayInputStream(data);
     }
 
     private <T> T capture(Capture<T> capture) {
-        if (!visible) return null;
-        return serial(() -> {
-            if (device == null || !visible) return null;
-            try {
-                T jpeg = capture.read(device);
-                frameErrors = 0;
-                return jpeg;
-            } catch (IOException e) {
-                if (e instanceof Transport.PtpError) {
-                    int code = ((Transport.PtpError) e).code;
-                    if (code == 0x200f || code == 0x2019) return null;
-                }
-                if (++frameErrors >= 5) {
-                    lastError = "Live View прерван. " + e.getMessage();
-                    disconnect();
-                }
-                return null;
+        return visible ? serial(() -> readFrame(capture), null) : null;
+    }
+
+    // The WebView asks for its next frame only after consuming the previous reply.
+    // Its UI thread never waits for a camera read.
+    void requestFrame(Consumer<byte[]> result) {
+        try {
+            worker.execute(() -> result.accept(readFrame(this::packPreview)));
+        } catch (RejectedExecutionException closed) {
+            result.accept(null);
+        }
+    }
+
+    private byte[] packPreview(Transport camera) throws IOException {
+        try (InputStream jpeg = openJpeg(camera)) {
+            if (jpeg == null) return null;
+            int n = jpeg.available();
+            if (n < 5 || n > 8 * 1024 * 1024) throw new IOException("Некорректный размер превью");
+            // ImageDecoder needs the JPEG at offset zero on Android. Store its
+            // little-endian length at the end and disclose no previous pixels in the gap.
+            byte[] packet = previewMessage;
+            if (packet == null || packet.length < n+4 || packet.length > n+4+48*1024)
+                packet = new byte[(n+4+16383) & ~16383];
+            previewMessage = packet.length <= 1024*1024 ? packet : null;
+            if (jpeg.read(packet,0,n) != n) throw new IOException("Неполный кадр Sony");
+            int end = packet.length-4;
+            Arrays.fill(packet,n,end,(byte) 0);
+            packet[end] = (byte)n;
+            packet[end+1] = (byte)(n >>> 8);
+            packet[end+2] = (byte)(n >>> 16);
+            packet[end+3] = 0;
+            return packet;
+        }
+    }
+
+    private <T> T readFrame(Capture<T> capture) {
+        if (device == null || !visible) return null;
+        try {
+            T jpeg = capture.read(device);
+            frameErrors = 0;
+            return jpeg;
+        } catch (IOException | RuntimeException e) {
+            if (e instanceof Transport.PtpError ptp && (ptp.code == 0x200f || ptp.code == 0x2019)) return null;
+            if (++frameErrors >= 5) {
+                lastError = "Live View прерван. " + e.getMessage();
+                disconnect();
             }
-        }, null);
+            return null;
+        }
     }
 
     private void disconnect() {
+        previewMessage = null;
         if (device == null) return;
-        try { if (session) device.call(0x1003, null); } catch (IOException ignored) {}
-        try { device.close(); } catch (IOException ignored) {}
+        // A detached Android USB device can also throw during teardown.
+        try { if (session) device.call(0x1003, null); } catch (IOException | RuntimeException ignored) {}
+        try { device.close(); } catch (IOException | RuntimeException ignored) {}
         session = false;
         props = null;
         device = null;

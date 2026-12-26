@@ -1,5 +1,9 @@
 plugins {
-    id("com.android.application") version "8.9.2"
+    id("com.android.application") version "8.9.3"
+}
+
+dependencies {
+    implementation("androidx.webkit:webkit:1.18.0")
 }
 
 android {
@@ -24,6 +28,9 @@ android {
     }
     buildTypes {
         release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             // Local test certificate, never publish this build.
             signingConfig = signingConfigs.getByName("debug")
         }

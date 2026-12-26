@@ -30,6 +30,10 @@ import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.window.OnBackInvokedDispatcher;
 
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import java.util.Collections;
 import java.util.UUID;
 
 public final class MainActivity extends Activity {
@@ -41,6 +45,7 @@ public final class MainActivity extends Activity {
     private ValueCallback<Uri[]> chooser;
     private PermissionRequest microphone;
     private boolean backPending;
+    private boolean previewPending;
     private static final long GRACE_MS = 10_000;
     private final Handler lifecycle = new Handler(Looper.getMainLooper());
     private long expireAt;
@@ -124,6 +129,21 @@ public final class MainActivity extends Activity {
         web.setWebViewClient(new LocalPage(monitor, getAssets()));
         web.setWebChromeClient(new Chrome());
         web.addJavascriptInterface(bridge, "Android");
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)) {
+            WebViewCompat.addWebMessageListener(web, "JpegPreview", Collections.singleton("https://app.local"),
+                (view, message, origin, main, reply) -> {
+                    if (!main || !LocalPage.local(origin) || previewPending || view != web || isDestroyed()) return;
+                    previewPending = true;
+                    monitor.requestFrame(bytes -> lifecycle.post(() -> {
+                        previewPending = false;
+                        if (view != web || isDestroyed()) return;
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)) {
+                            reply.postMessage(bytes == null ? new byte[0] : bytes);
+                        }
+                    }));
+                });
+        }
         setContentView(screen);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
