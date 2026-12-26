@@ -6,6 +6,11 @@ import subprocess
 import numpy as np
 
 
+def controls():
+    return (np.linspace(0,1,1920), np.linspace(.20,.47,1920),
+            np.random.default_rng(709).uniform(.05,.95,(6,96,3)))
+
+
 def target():
     frame = np.full((2160, 3840, 3), .335, dtype=np.float32)
     ramp = np.arange(33) / 32
@@ -16,9 +21,10 @@ def target():
         tile[:, :, 1] = ramp.repeat(10)[:, None]
         tile[:, :, 2] = ramp[b]
     # Independent validation, including a dense grayscale sweep around the pivot.
-    frame[1815:1915,1920:] = np.linspace(0,1,1920)[None,:,None]
-    frame[1920:2020,1920:] = np.linspace(.20,.47,1920)[None,:,None]
-    frame[2025:2145,1920:] = np.random.default_rng(709).uniform(.05,.95,(6,96,3)).repeat(20,0).repeat(20,1)
+    gray, pivot, colors = controls()
+    frame[1815:1915,1920:] = gray[None,:,None]
+    frame[1920:2020,1920:] = pivot[None,:,None]
+    frame[2025:2145,1920:] = colors.repeat(20,0).repeat(20,1)
     return np.rint(frame*65535).astype('<u2')
 
 
@@ -28,10 +34,21 @@ def render(path):
                    input=target().tobytes(),check=True)
 
 
-def sample(path):
+def read_chart(path):
+    from PIL import Image
+    with Image.open(path) as image:
+        if image.size != (3840, 2160):
+            raise ValueError("Use the original 3840 x 2160 chart without scaling")
     data = subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(path),'-frames:v','1',
                                     '-pix_fmt','rgb48le','-f','rawvideo','-'])
-    data = np.frombuffer(data, '<u2').reshape(2160,3840,3)
+    return np.frombuffer(data, '<u2').reshape(2160,3840,3)
+
+
+def sample(path):
+    return grid(read_chart(path))
+
+
+def grid(data):
     parts = []
     for b in range(33):
         x, y = 640*(b%6)+23, 360*(b//6)+15

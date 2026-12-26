@@ -239,6 +239,16 @@ class Pixel:
         assert (Fixture.opened, Fixture.closed, Fixture.controls) == (2, 2, 0)
         print("PASS second renderer loss stopped without a restart loop", flush=True)
 
+    def check_color(self, export):
+        from resolve_accuracy import compare, pixels, probe, reference
+
+        self.guard()
+        expected, digest = reference(export)
+        result = self.js(probe())
+        assert result["gpu"] and result["table"] == digest, "Check the supplied Resolve export"
+        print("PASS Pixel WebGL, 35937 RGB8 nodes", flush=True)
+        compare(pixels(result), expected)
+
     def remove(self):
         if "Success" not in self.adb("uninstall", PACKAGE):
             raise RuntimeError("Could not remove temporary test package")
@@ -311,10 +321,13 @@ if __name__ == "__main__":
     parser.add_argument("--profiles", nargs="+", choices=("light", "medium", "high"), default=["medium"])
     parser.add_argument("--recovery", choices=("foreground", "background"),
                         help="After sampling, terminate only the QA WebView to exercise recovery (Android 10+)")
+    parser.add_argument("--resolve", type=Path, help="Local 16-bit export to check against WebGL output")
     parser.add_argument("--seconds", type=int, default=15)
     args = parser.parse_args()
     if not __debug__ or not 5 <= args.seconds <= 60:
         parser.error("Leave assertions enabled and select a 5–60 second sample")
+    if args.recovery and args.resolve:
+        parser.error("Use separate runs for renderer termination and color verification")
     phone = Pixel(args.serial)
     phone.guard(home=True)
     (ROOT / "build").mkdir(exist_ok=True)
@@ -333,3 +346,5 @@ if __name__ == "__main__":
             phone.recovery(args.recovery, cleanup)
         else:
             phone.js("demo().then(()=>true)")
+            if args.resolve:
+                phone.check_color(args.resolve)
