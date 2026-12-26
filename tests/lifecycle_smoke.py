@@ -1,0 +1,158 @@
+"""Reproduce pause/resume, signal loss and recording races without hardware."""
+from playwright.sync_api import sync_playwright
+from web_smoke import static_site
+
+
+PROBE = r"""async () => {
+    const report={};
+    const shown=hidden=>{
+        Object.defineProperty(document,'hidden',{value:hidden,configurable:true});
+        document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const good={online:true,battery:80,settings:{},rec:0,dest:17,photos:10};
+    const realStream=stream;
+    let release,attempts=0,streams=0;
+    const barrier=new Promise(r=>release=r);
+    request=async cmd=>{
+        if(cmd==='disconnect')return barrier;
+        attempts++;return good;
+    };
+    stream=()=>streams++;
+    connected(true);displayStatus(good);
+    const a=connect('usb'), b=connect('wifi');
+    release();
+    await Promise.all([a,b]);
+    clearTimeout(pollTimer);
+    report.singleConnect=(attempts===1&&streams===1)||[attempts,streams];
+
+    const replies=[];
+    request=()=>new Promise(r=>replies.push(r));
+    const first=poll(version);
+    for(let i=0;i<5;i++){shown(true);shown(false);}
+    report.singleStatus=replies.length===1||replies.length;
+    replies.forEach(r=>r(good));
+    await first;
+    await Promise.resolve();
+    clearTimeout(pollTimer);
+
+    let shutters=0, finish;
+    request=()=>new Promise(r=>{shutters++;finish=r;});
+    const click=$('photo').onclick();
+    displayStatus(good);
+    $('photo').click();
+    report.singleShutter=shutters===1||shutters;
+    finish(good);
+    if(shutters===1)await click;
+    const failed=$('rec').onclick();
+    connected(false);version++;
+    finish(good);
+    await failed;
+    report.noRec=!pending&&$('rec').hidden&&!view.classList.contains('recording');
+    connected(true);displayStatus(good);
+
+    stream=realStream;
+    const originalFetch=window.fetch, timer=window.setTimeout, delays=[];
+    let queries=0;
+    window.fetch=async ()=>{
+        if(++queries===14)version++;
+        return {ok:true,status:204};
+    };
+    window.setTimeout=(fn,ms)=>{delays.push(ms);return timer(fn,0);};
+    frameTime=performance.now()-6000;
+    await stream(version);
+    window.setTimeout=timer;window.fetch=originalFetch;
+    report.emptyBackoff=(delays.at(-1)>=200&&delays[0]<=30)||delays;
+    report.stale=!$('badge').textContent.includes('LIVE')&&!$('warning').hidden;
+    const input=makeCanvas(200,100);
+    feed(input,200,100);
+    report.recovered=$('badge').textContent.includes('LIVE')&&$('warning').hidden;
+    request=async()=>{throw Error('offline')};
+    await poll(version);
+    report.lost=!online&&!$('badge').textContent.includes('LIVE')&&$('rec').hidden;
+    await changeSource('uvc');
+    feed(input,200,100);
+
+    // Simulate granting permission after the app has left and re-entered the foreground.
+    let micResolve,starts=0;
+    const track={stopped:false,stop(){this.stopped=true;}};
+    let tracks, canvasTrack;
+    original.captureStream=()=>{
+        canvasTrack={...track,stopped:false};
+        const acquired=tracks=[canvasTrack];
+        return {addTrack:t=>acquired.push(t),getTracks:()=>acquired};
+    };
+    navigator.mediaDevices.getUserMedia=()=>new Promise(r=>micResolve=r);
+    window.MediaRecorder=class{
+        static isTypeSupported(){return true;}
+        constructor(input){this.stream=input;}
+        start(){this.state='recording';starts++;}
+        stop(){this.state='inactive';this.onstop();}
+    };
+    $('mic').click();
+    const start=$('local').onclick();
+    feed(input,200,100);
+    report.waitMic=$('local').disabled&&$('mic').disabled;
+    shown(true);shown(false);
+    report.cancelledVideo=canvasTrack.stopped;
+    micResolve({getAudioTracks:()=>[track]});
+    await start;
+    report.cancelledMic=(!starts&&track.stopped&&!recorder)||[starts,track.stopped];
+    if(recorder)stopLocal();
+    const next=$('local').onclick();
+    const audio={...track,stopped:false};
+    micResolve({getAudioTracks:()=>[audio]});
+    await next;
+    report.started=!!recorder&&$('local').classList.contains('active')&&!$('local').disabled;
+    const rec=recorder, originalStop=rec.onstop;
+    rec.onstop=()=>{};
+    shown(true);
+    report.released=tracks.every(t=>t.stopped);
+    await changeSource('demo');
+    await originalStop();
+    shown(false);
+    report.reset=!recorder&&$('local').disabled&&$('mic').disabled&&!$('local').classList.contains('active');
+
+    await changeSource('uvc');
+    feed(input,200,100);
+    navigator.mediaDevices.getUserMedia=async()=>{throw Error('Permission denied');};
+    await $('local').onclick();
+    report.denied=!recorder&&canvasTrack.stopped&&!$('local').disabled&&!$('mic').disabled;
+    let requestVideo;
+    $('source').click();
+    navigator.mediaDevices.enumerateDevices=async()=>[{kind:'videoinput',deviceId:'synthetic'}];
+    navigator.mediaDevices.getUserMedia=()=>new Promise(r=>requestVideo=r);
+    await $('uvc').onclick();
+    const opening=$('devices').querySelector('button').onclick();
+    const camera={...track,stopped:false};
+    await changeSource('demo');
+    requestVideo({getVideoTracks:()=>[camera],getTracks:()=>[camera]});
+    await opening;
+    report.cancelledVideoInput=source==='demo'&&camera.stopped;
+    const capture=window.createImageBitmap;
+    let decode;
+    window.createImageBitmap=()=>new Promise(r=>decode=r);
+    const stale=openFile(new File(['test'],'test.jpg',{type:'image/jpeg'}));
+    await changeSource('file');
+    const bitmap=makeCanvas(20,40);
+    bitmap.close=()=>bitmap.closed=true;
+    decode(bitmap);await stale;
+    window.createImageBitmap=capture;
+    report.cancelledImage=source==='file'&&bitmap.closed;
+    return report;
+}"""
+
+
+if __name__ == "__main__":
+    with static_site() as origin, sync_playwright() as pw:
+        with pw.chromium.launch(args=["--disable-webgl"]) as browser:
+            page = browser.new_page(viewport={"width": 923, "height": 411}, is_mobile=True, has_touch=True)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.add_init_script("window.Android={awake(){},bright(){},cutouts(){return '[]'}}")
+            page.goto(origin)
+            page.wait_for_function("original.width>1")
+            results = page.evaluate(PROBE)
+            for name, result in results.items():
+                print("PASS" if result is True else "FAIL", name, result, flush=True)
+            assert not errors, errors
+            assert all(value is True for value in results.values()), results

@@ -116,7 +116,8 @@ function filtered(){
 function caption(){
     const shot=review&&current();
     const [badge,text]=$('pCaption').children;
-    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
+    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):!$('warning').hidden?$('badge').textContent:
+        online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
     text.textContent=shot?shot.name+'   '+img.naturalWidth+' × '+img.naturalHeight+
         (shot.rating<0?'   XMP защищён':''):!folder?'Выбери папку съёмки':!online?'Просмотр папки':status?.dest!==17?'Для передачи установи PC+Camera на Sony':'ZV-E10   ·   '+(status.battery>=0?status.battery+'%':'')+'   ·   '+status.photos+' кадров на SD';
     pressed('pLive',!review);

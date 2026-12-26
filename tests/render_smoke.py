@@ -1,11 +1,7 @@
 """Reproduce renderer races with a controlled signal and real WebGL fences."""
-from functools import partial
-from http.server import ThreadingHTTPServer
-import threading
-
 from playwright.sync_api import sync_playwright
 
-from web_smoke import StaticWeb, WEB
+from web_smoke import static_site
 
 
 PROBE = r"""async () => {
@@ -111,12 +107,5 @@ def verify(pw, origin):
 
 
 if __name__ == "__main__":
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticWeb, directory=str(WEB))) as http:
-        thread = threading.Thread(target=http.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with sync_playwright() as pw:
-                verify(pw, f"http://127.0.0.1:{http.server_port}/")
-        finally:
-            http.shutdown()
-            thread.join()
+    with static_site() as origin, sync_playwright() as pw:
+        verify(pw, origin)

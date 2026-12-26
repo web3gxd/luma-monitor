@@ -1,9 +1,6 @@
 """Check phone layout and touch gestures on a 16:9 local demo. No camera access."""
-from functools import partial
-from http.server import ThreadingHTTPServer
-import threading
 from playwright.sync_api import sync_playwright
-from web_smoke import StaticWeb, WEB
+from web_smoke import static_site
 
 def swipe(session, start, end):
     for action, y in (("touchStart", start), ("touchMove", (start+end)//2),
@@ -74,13 +71,6 @@ def layouts(browser, origin):
 
 
 if __name__ == "__main__":
-    with ThreadingHTTPServer(("127.0.0.1",0),partial(StaticWeb,directory=str(WEB))) as server:
-        thread=threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
-        try:
-            with sync_playwright() as pw:
-                with pw.chromium.launch(args=["--enable-unsafe-swiftshader"]) as browser:
-                    layouts(browser,f"http://127.0.0.1:{server.server_port}/")
-        finally:
-            server.shutdown()
-            thread.join()
+    with static_site() as origin, sync_playwright() as pw:
+        with pw.chromium.launch(args=["--enable-unsafe-swiftshader"]) as browser:
+            layouts(browser, origin)

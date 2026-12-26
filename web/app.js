@@ -51,7 +51,7 @@ let studio=null;
 if(!android && ticket) {
     $('photoMode').hidden=false;
     action('photoMode',async()=>{
-        if(recorder||working)throw Error('Сначала заверши запись или подключение');
+        if(recorder||pendingTake||working)throw Error('Сначала заверши запись или подключение');
         if(!document.fullscreenElement)document.documentElement.requestFullscreen().catch(()=>{});
         if(!window.openStudio) {
             const script=document.createElement('script');
@@ -93,7 +93,7 @@ dialog.onclick=e=>{
     const r=dialog.getBoundingClientRect();
     if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();
 };
-dialog.onclose=()=>{$('toast').hidden=true;};
+dialog.onclose=()=>{videoRequest=null;$('toast').hidden=true;};
 function action(id,fn) {
     $(id).onclick=async()=>{try{await fn();}catch(e){notify(e.message);}};
 }
@@ -111,6 +111,7 @@ async function request(cmd) {
     if (!res.ok) throw Error('Нет связи с приложением. Запусти LUMA заново');
     const data=await res.json();
     if(data.error) throw Error(data.error);
+    if(data.online===false && cmd!=='disconnect' && cmd!=='ping')throw Error('Sony отключена');
     return data;
 }
 if(!android) setInterval(()=>request('ping').catch(()=>{}),15000);
@@ -142,10 +143,11 @@ const effect=makeCanvas(1,1).getContext('2d',{willReadFrequently:true});
 const guide=$('guides').getContext('2d');
 const view=$('view'), stage=$('stage');
 let source='demo', version=0, frameTime=0, lastMeter=-1e4, lastInspect=0, fps=0, frames=0, fpsTime=0;
-let pollTimer, sleeping=false;
+let pollTimer, polling, sleeping=false;
 let opt={}, lut=null, reference=null, compare=null, divide=.5, inspector=false;
 let zoom=1, cx=.5, cy=.5, pointer=[.5,.5], drag=null, frozen=false, afPoint=null;
 let online=false, pending=null, status=null, locked=false, mediaUrl, recorder=null, working=false;
+let pendingTake=null, videoRequest=null;
 const presets={
     light:{fps:18,meter:1000,status:2600},
     medium:{fps:25,meter:500,status:1600},
@@ -464,7 +466,10 @@ function feed(image,w,h) {
         fps=Math.round(frames*1000/(frameTime-fpsTime));frames=0;fpsTime=frameTime;
     }
     if(changed||frames===0&&!mobile)$('pixels').textContent=w+'×'+h+(['demo','image'].includes(source)||!fps?'':'  '+fps+' fps');
-    if(!$('warning').hidden)$('warning').hidden=true;
+    if(!$('warning').hidden){
+        $('warning').hidden=true;
+        sourceBadge();localControls();studio?.update();
+    }
     repaint(changed||source==='demo'||source==='image',true);
     if(sampleRun) {
         if(sampleRun.last)sampleRun.gaps.push(start-sampleRun.last);
@@ -476,18 +481,26 @@ function feed(image,w,h) {
 function resetCompare() {
     compare=null; $('split').hidden=true;pressed('compare',false);
 }
+function sourceBadge() {
+    $('badge').textContent=frozen?'СТОП-КАДР':
+        {demo:'ДЕМО',image:'ФОТО',file:'МЕДИА',uvc:'USB VIDEO',usb:'USB · LIVE',wifi:'WI-FI · LIVE'}[source];
+    $('badge').hidden=!frozen&&!opt.osd&&source!=='demo';
+}
+function localControls() {
+    const unavailable=['image','demo'].includes(source)||!$('warning').hidden;
+    $('local').disabled=!!pendingTake||(recorder?recorder.state==='inactive':unavailable||frozen);
+    $('freeze').disabled=$('mic').disabled=unavailable||!!pendingTake||!!recorder;
+    $('still').disabled=!$('warning').hidden;
+}
 function resetView() {
     zoom=1;cx=cy=.5;frozen=false;
     resetCompare();
     pressed('freeze',false);
     $('zoom').lastChild.textContent='1×';
-    $('badge').textContent={demo:'ДЕМО',image:'ФОТО',file:'МЕДИА',uvc:'USB VIDEO',usb:'USB · LIVE',wifi:'WI-FI · LIVE'}[source];
-    $('badge').hidden=!opt.osd && source!=='demo';
+    sourceBadge();
     $('player').hidden=source!=='file';
-    $('freeze').disabled=['image','demo'].includes(source);
-    $('local').disabled=['image','demo'].includes(source);
-    $('mic').disabled=$('local').disabled;
     $('warning').hidden=true;
+    localControls();
     fps=frames=0;fpsTime=performance.now();
 }
 new ResizeObserver(()=>repaint(true)).observe(stage);
@@ -516,8 +529,7 @@ action('freeze',()=>{
     frozen=!frozen;pressed('freeze',frozen);
     if(frozen)repaint(true);
     else resumeFrames();
-    $('badge').textContent=frozen?'СТОП-КАДР':source.toUpperCase();
-    $('badge').hidden=!frozen&&!opt.osd;
+    sourceBadge();localControls();
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));
 });
 action('compare',()=>{
@@ -719,7 +731,7 @@ function displayStatus(s) {
     $('telemetry').textContent=['mode','shutter','aperture','iso','ev','focus'].filter(k=>current[k])
         .map(k=>(k==='iso'?'ISO ':'')+format(k,current[k].value)).join('   ');
     $('summary').textContent='ZV-E10  ·  '+$('battery').textContent+(s.dest===1?' · PC Only! Фото могут потеряться.':'')+(s.touch===1?' · Фокус по касанию доступен':'');
-    $('photo').disabled=![16,17].includes(s.dest)||s.photos<=0||rec;
+    $('photo').disabled=!!$('photo').dataset.busy||![16,17].includes(s.dest)||s.photos<=0||rec;
     if(dialog.open && !$('controls').hidden)cameraParameters(s);
 }
 function cameraParameters(s) {
@@ -750,15 +762,24 @@ function cameraParameters(s) {
 }
 action('rec',async()=>{
     if(!online||pending)return;
+    const v=version;
     const start=status.rec!==1;
     pending={target:start,until:Date.now()+7000};displayStatus(status);
-    try {await request(start?'start':'stop');}catch(e){pending=null;displayStatus(status);throw e;}
+    try {await request(start?'start':'stop');}catch(e){
+        if(v!==version||!online)return;
+        pending=null;displayStatus(status);throw e;
+    }
 });
 document.querySelectorAll('[data-cmd]').forEach(btn=>btn.onclick=async()=>{
-    btn.disabled=true;
-    try{await request(btn.dataset.cmd);if(btn.id==='photo')notify('Команда спуска отправлена. Проверь карту Sony');}
-    catch(e){notify(e.message);}
-    finally{btn.disabled=false;}
+    if(!online||btn.disabled)return;
+    const v=version;
+    btn.dataset.busy='1';btn.disabled=true;
+    try{await request(btn.dataset.cmd);if(v===version&&btn.id==='photo')notify('Команда спуска отправлена. Проверь карту Sony');}
+    catch(e){if(v===version)notify(e.message);}
+    finally{
+        delete btn.dataset.busy;btn.disabled=false;
+        if(btn.id==='photo'&&online)displayStatus(status);
+    }
 });
 action('camera',()=>{cameraParameters(status);modal('controls','Управление Sony');});
 function cameraList() {
@@ -785,11 +806,15 @@ function savedCameras() {
 }
 action('source',()=>{savedCameras();modal('sources','Источник сигнала');});
 action('media',()=>modal('files','Медиа'));
-function hint(text) {
+function hint(text,label='НЕТ СИГНАЛА') {
+    if(!$('warning').hidden&&$('warning').textContent===text)return;
+    $('badge').textContent=label;
     $('warning').textContent=text;
     $('warning').hidden=false;
+    stopLocal();localControls();studio?.update();
 }
 function stopMedia() {
+    videoRequest=null;
     video.pause();video.onloadeddata=null;video.ontimeupdate=null;
     video.srcObject?.getTracks().forEach(track=>track.stop());
     video.srcObject=null;video.removeAttribute('src');video.load();
@@ -797,7 +822,16 @@ function stopMedia() {
     mediaUrl=null;
 }
 function stopLocal() {
-    if(recorder && recorder.state!=='inactive')recorder.stop();
+    if(pendingTake) {
+        pendingTake.getTracks().forEach(t=>t.stop());
+        pendingTake=null;
+        localControls();
+    }
+    if(!recorder)return;
+    const stream=recorder.stream;
+    if(recorder.state!=='inactive')recorder.stop();
+    stream.getTracks().forEach(t=>t.stop());
+    localControls();
 }
 function connected(state) {
     online=state;
@@ -808,43 +842,56 @@ function connected(state) {
     for(const id of ['disconnect','camera','rec'])$(id).hidden=!state;
     $('source').lastChild.textContent=state?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     if(!state) {
+        if(dialog.open&&!$('controls').hidden)dialog.close();
         $('telemetry').hidden=true;
         $('battery').textContent=''; $('film').hidden=true;
+        $('rec').classList.remove('active');
         view.classList.remove('recording'); pending=status=null;
         $('params').replaceChildren();
     }
 }
 async function changeSource(mode) {
     if(working)throw Error('Дождись завершения подключения');
-    version++;
-    endMeasurement();resumeFrames();clearTimeout(pollTimer);
-    stopLocal();stopMedia();
-    if(online) {
-        connected(false);
-        await request('disconnect').catch(()=>{});
+    working=true;
+    try {
+        version++;meterVersion++;
+        endMeasurement();resumeFrames();clearTimeout(pollTimer);
+        stopLocal();stopMedia();resumeFile=false;
+        if(online) {
+            connected(false);
+            await request('disconnect').catch(()=>{});
+        }
+        source=mode;
+        copyFrame=0;
+        resetView();frameTime=0;
+        $('connectState').textContent='';
+        return version;
+    } finally {working=false;}
+}
+function checkSignal() {
+    if(!frozen&&!studio?.review&&performance.now()-frameTime>4000) {
+        hint('Нет свежего кадра · Проверь режим Sony');
     }
-    source=mode;
-    copyFrame=0;
-    resetView();frameTime=0;
-    $('connectState').textContent='';
-    return version;
 }
 async function poll(v) {
-    if(v!==version||!online||sleeping)return;
+    if(v!==version||!online||sleeping||polling===v)return;
+    polling=v;
     try{
+        checkSignal();
         const data=await request('status');
         if(!data.online)throw Error('Sony отключена');
         if(v!==version||sleeping)return;
         displayStatus(data);
-        if(!frozen && !studio?.review && performance.now()-frameTime>4000)hint('Нет свежего кадра · Проверь режим Sony');
+        checkSignal();
     }catch(e){
         if(v!==version||sleeping)return;
         if(!e.message.includes('2019')) {
-            version++;stopLocal();connected(false);hint(e.message);
-            $('local').disabled=true;
-            request('disconnect').catch(()=>{});return;
+            version++;resumeFrames();connected(false);hint(e.message);
+            working=true;
+            try {await request('disconnect').catch(()=>{});} finally {working=false;}
+            return;
         }
-    }
+    }finally{if(polling===v)polling=undefined;}
     pollTimer=setTimeout(()=>poll(v),pending?400:budget.status);
 }
 let wakeFrames=null;
@@ -853,14 +900,21 @@ function resumeFrames(){
     wakeFrames=null;
 }
 async function stream(v) {
-    let bad=0,next=0;
+    let bad=0,empty=0,next=0;
     let codec=android && typeof ImageDecoder==='function';
     while(v===version&&online) {
         const start=performance.now();
         if(sleeping||frozen||studio?.review) {await new Promise(r=>{wakeFrames=r;});continue;}
         try{
             const res=await fetch('/frame',{headers,cache:'no-store'});
-            if(res.status===204){await new Promise(r=>setTimeout(r,opt.performance==='light'?24:12));continue;}
+            if(v!==version||sleeping||frozen||studio?.review)continue;
+            if(res.status===204){
+                checkSignal();
+                const retry=opt.performance==='light'?24:12;
+                const wait=Math.min(250,retry<<Math.min(5,Math.max(0,empty++-2)));
+                await new Promise(r=>setTimeout(r,wait));
+                continue;
+            }
             if(!res.ok)throw Error('Нет потока');
             const data=codec?await res.arrayBuffer():await res.blob();
             if(v!==version||sleeping||frozen||studio?.review)continue;
@@ -884,16 +938,15 @@ async function stream(v) {
                     sampleRun.received++;
                 }
                 try {feed(img,img.displayWidth||img.width,img.displayHeight||img.height);} finally {img.close();}
-                if($('local').disabled)$('local').disabled=false;
             } else img.close();
-            bad=0;
+            bad=empty=0;
             // Compensate timer jitter without queuing frames after a stall.
             const interval=1000/budget.fps;
             next=Math.max(next,start-interval*.25)+interval;
             const delay=next-performance.now();
             if(delay>1)await new Promise(r=>setTimeout(r,delay));
         }catch(e){
-            if(++bad>3&&v===version)hint('Ошибка Live View. Подключи Sony заново');
+            if(++bad>3&&v===version&&!sleeping&&!frozen&&!studio?.review)hint('Ошибка Live View. Подключи Sony заново');
             await new Promise(r=>setTimeout(r,250));
         }
     }
@@ -902,25 +955,24 @@ async function connect(mode) {
     if(working)return;
     const ip=mode==='usb'?'':$('ip').value.trim();
     const v=await changeSource(mode);
+    if(v!==version)return;
     working=true;
+    hint('Ожидание Live View…','ОЖИДАНИЕ');
     $('connectState').textContent=mode==='usb'?'Открываю USB…':'Подключаюсь. При запросе подтверди Pairing на Sony…';
     $('usb').disabled=$('wifi').disabled=true;
     try {
         const data=await request(mode==='usb'?'usb':'wifi:'+ip);
         if(!data.online)throw Error('Камера не ответила');
         const saved=cameraList().filter(x=>x.mode!==mode||x.ip!==ip);
-        localStorage.setItem('savedSony',JSON.stringify([{mode,ip},...saved].slice(0,5)));
+        try {localStorage.setItem('savedSony',JSON.stringify([{mode,ip},...saved].slice(0,5)));} catch {}
         connected(true);displayStatus(data);$('connectState').textContent='';
-        $('local').disabled=true;
         dialog.close();original.width=1;$('screen').width=1;$('guides').width=1;
-        hint('Ожидание Live View…');frameTime=performance.now();
+        frameTime=performance.now();
         if(data.dest===1)notify('PC Only! Переключи сохранение фото на карту Sony');
         stream(v);pollTimer=setTimeout(()=>poll(v),800);
     }catch(e) {
         $('connectState').textContent=e.message;
         if(!dialog.open)notify(e.message);
-        $('local').disabled=true;
-        $('badge').textContent='НЕТ СИГНАЛА';
         hint('Sony не подключена');
     }finally{
         working=false;$('usb').disabled=$('wifi').disabled=false;
@@ -935,8 +987,10 @@ async function openImage(img,kind) {
     dialog.close();
 }
 async function demo() {
+    const v=version;
     const img=new Image();
     img.src='teton.jpg'; await img.decode();
+    if(v!==version)return;
     const example=makeCanvas(1280,720);
     example.getContext('2d').drawImage(img,0,66,1280,720,0,0,1280,720);
     await openImage(example,'demo');
@@ -956,12 +1010,13 @@ function videoFrames(v) {
 }
 video.onplay=()=>icon($('play'),'pause');
 video.onpause=()=>icon($('play'),'play');
-action('play',async()=>{if(video.paused){frozen=false;pressed('freeze',false);await video.play();}else video.pause();});
+action('play',async()=>{if(video.paused){frozen=false;pressed('freeze',false);sourceBadge();localControls();await video.play();}else video.pause();});
 $('seek').oninput=()=>{video.currentTime=Number($('seek').value);};
 async function openFile(f) {
     if(f.type.startsWith('image/') || /\.(jpg|jpeg|png|webp)$/i.test(f.name)) {
+        const v=version;
         const img=await createImageBitmap(f);
-        await openImage(img,'image');img.close();
+        try {if(v===version)await openImage(img,'image');} finally {img.close();}
         return;
     }
     const v=await changeSource('file');
@@ -971,13 +1026,20 @@ async function openFile(f) {
         $('seek').value=video.currentTime;
         $('elapsed').textContent=stamp(video.currentTime);
     };
-    try {await video.play();}catch {throw Error('Видео не открылось. Проверь формат и кодек');}
+    try {await video.play();}catch {
+        if(v!==version)return;
+        stopMedia();hint('Видео не открылось. Проверь формат и кодек');
+        throw Error($('warning').textContent);
+    }
+    if(v!==version)return;
     dialog.close();videoFrames(v);
 }
 action('browse',()=>pick('image/*,video/*',openFile));
 action('uvc',async()=>{
     // Only open the selected input. Never probe with a default webcam stream.
+    const before=version;
     const devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    if(before!==version||!dialog.open)return;
     if(!devices.length)throw Error('Видеовходов нет. Включи USB Streaming и проверь кабель');
     $('devices').replaceChildren();
     const p=document.createElement('p');
@@ -987,14 +1049,30 @@ action('uvc',async()=>{
         const btn=document.createElement('button');btn.className='wide';
         btn.textContent=d.label||'Имя скрыто · выбрать в браузере';
         btn.onclick=async()=>{
+            if(working||videoRequest||before!==version)return;
+            videoRequest=btn;
+            let media;
             try{
-                if(working)return;
-                const media=await navigator.mediaDevices.getUserMedia({video:d.deviceId?{deviceId:{exact:d.deviceId}}:true,audio:false});
+                media=await navigator.mediaDevices.getUserMedia({video:d.deviceId?{deviceId:{exact:d.deviceId}}:true,audio:false});
+                if(videoRequest!==btn||before!==version||!dialog.open||sleeping)return;
                 const v=await changeSource('uvc');
+                if(v!==version||sleeping)return;
                 video.srcObject=media; video.muted=true;
-                media.getVideoTracks()[0].onended=()=>{if(v===version){stopLocal();hint('Видеовход отключён');}};
-                await video.play();dialog.close();videoFrames(v);
-            }catch(e){notify(e.message);}
+                media.getVideoTracks()[0].onended=()=>{
+                    if(v!==version)return;
+                    version++;stopMedia();hint('Видеовход отключён');
+                };
+                await video.play();
+                if(v!==version)return;
+                media=null;
+                dialog.close();videoFrames(v);
+            }catch(e){
+                if(media&&video.srcObject===media){stopMedia();hint('Видеовход недоступен');}
+                if(before===version||media)notify(e.message);
+            }finally{
+                if(videoRequest===btn)videoRequest=null;
+                media?.getTracks().forEach(t=>t.stop());
+            }
         };
         $('devices').append(btn);
     }
@@ -1049,35 +1127,41 @@ function addTake(blob,name) {
 }
 action('local',async()=>{
     if(recorder){stopLocal();return;}
+    if(pendingTake||sleeping)return;
     if(!window.MediaRecorder||!original.captureStream)throw Error('Обнови браузер или Android System WebView');
     if(frozen||original.width===1||!$('warning').hidden)throw Error('Нужен активный видеосигнал');
     const mime=['video/webm;codecs=vp8'+(wantMic?',opus':''),'video/webm','video/mp4'].find(m=>MediaRecorder.isTypeSupported(m));
     if(!mime)throw Error('Системный видеокодек недоступен');
-    $('local').disabled=true;
-    const stream=original.captureStream(budget.fps);
-    const v=version;
+    const stream=pendingTake=original.captureStream(budget.fps);
+    localControls();
     try {
         if(wantMic) {
             const mic=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+            if(pendingTake!==stream) {
+                mic.getAudioTracks().forEach(track=>track.stop());
+                return;
+            }
             for(const track of mic.getAudioTracks())stream.addTrack(track);
         }
-        if(v!==version)throw Error('Источник уже изменился');
         const rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:6500000});
         const parts=[];let total=0;
         rec.ondataavailable=e=>{
             if(!e.data.size)return;
             parts.push(e.data);total+=e.data.size;
             if(total>256*1024*1024&&rec.state==='recording') {
-                notify('Достигнут лимит дубля 256 МБ. Сохраняю файл');rec.stop();
+                notify('Достигнут лимит дубля 256 МБ. Сохраняю файл');stopLocal();
             }
         };
-        rec.onerror=()=>notify('Сбой видеокодера. Проверь сохранённый фрагмент');
+        rec.onerror=()=>{
+            if(recorder===rec)stopLocal();
+            notify('Сбой видеокодера. Проверь сохранённый фрагмент');
+        };
         rec.onstop=async()=>{
             stream.getTracks().forEach(t=>t.stop());
             recorder=null;clearInterval(takeTimer);
             $('local').classList.remove('active');$('local').querySelector('span').textContent='Запись превью';
-            $('mic').disabled=$('local').disabled;
-            $('freeze').disabled=['image','demo'].includes(source);
+            localControls();
+            if(document.hidden)visibility();
             const blob=new Blob(parts,{type:mime.split(';')[0]});
             if(!blob.size){notify('Кадры не записаны');return;}
             const name=filename(mime.includes('mp4')?'mp4':'webm');
@@ -1086,19 +1170,25 @@ action('local',async()=>{
         };
         rec.start(1000);recorder=rec;
         startedAt=Date.now();
-        $('mic').disabled=$('freeze').disabled=true;
         $('local').classList.add('active');
         const update=()=>$('local').querySelector('span').textContent=stamp((Date.now()-startedAt)/1000);
         update();takeTimer=setInterval(update,500);
-    }catch(e){stream.getTracks().forEach(t=>t.stop());throw e;}
-    finally{$('local').disabled=false;}
+    }catch(e){
+        stream.getTracks().forEach(t=>t.stop());
+        if(pendingTake===stream)throw e;
+    }finally{
+        if(pendingTake===stream)pendingTake=null;
+        localControls();
+    }
 });
 let resumeFile=false;
-document.addEventListener('visibilitychange',()=>{
-    sleeping=document.hidden && (android||!recorder);
+function visibility(){
+    const pause=document.hidden && (android||!recorder);
+    if(pause===sleeping)return;
+    sleeping=pause;
     if(sleeping){
-        endMeasurement();meterVersion++;clearTimeout(pollTimer);
-        if(android)stopLocal();
+        endMeasurement();meterVersion++;clearTimeout(pollTimer);videoRequest=null;
+        stopLocal();
         resumeFile=source==='file'&&!video.paused;
         if(resumeFile)video.pause();
     }else{
@@ -1107,13 +1197,15 @@ document.addEventListener('visibilitychange',()=>{
         resumeFrames();
         if(online){clearTimeout(pollTimer);poll(version);}
     }
-});
+}
+document.addEventListener('visibilitychange',visibility);
 window.addEventListener('beforeunload',event=>{
     if(recorder||saving){event.preventDefault();event.returnValue='';}
 });
 window.addEventListener('pagehide',()=>{
+    version++;clearTimeout(pollTimer);resumeFrames();
     if(online)fetch('/api?cmd=disconnect',{headers,keepalive:true}).catch(()=>{});
-    stopMedia();
+    stopLocal();stopMedia();
 });
 document.addEventListener('keydown',e=>{
     if(studio)return;

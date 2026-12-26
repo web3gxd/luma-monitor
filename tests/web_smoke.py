@@ -1,5 +1,6 @@
 """Playwright + Pillow. Check real monitor pixels and scopes in WebGL2 and Canvas 2D."""
 from base64 import b64decode
+from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -18,6 +19,18 @@ STEPS = [0, 8, 35, 72, 132, 180, 245, 255]
 class StaticWeb(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+
+@contextmanager
+def static_site(web=WEB):
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticWeb, directory=str(web))) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def displayed_image(page):
@@ -118,18 +131,8 @@ def check(page, base, mode):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Enable Python assertions")
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(StaticWeb, directory=str(WEB))) as http:
-        thread = threading.Thread(target=http.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with sync_playwright() as pw:
-                for mode, flag in (("GPU", "--use-angle=swiftshader"), ("CPU", "--disable-webgl")):
-                    browser = pw.chromium.launch(headless=True, args=[flag, "--use-fake-device-for-media-stream"])
-                    try:
-                        page = browser.new_page(viewport={"width": 1360, "height": 840})
-                        check(page, f"http://127.0.0.1:{http.server_port}/", mode)
-                    finally:
-                        browser.close()
-        finally:
-            http.shutdown()
-            thread.join()
+    with static_site() as origin, sync_playwright() as pw:
+        for mode, flag in (("GPU", "--use-angle=swiftshader"), ("CPU", "--disable-webgl")):
+            with pw.chromium.launch(args=[flag, "--use-fake-device-for-media-stream"]) as browser:
+                page = browser.new_page(viewport={"width": 1360, "height": 840})
+                check(page, origin, mode)
