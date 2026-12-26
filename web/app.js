@@ -783,31 +783,47 @@ function displayStatus(s) {
     $('photo').disabled=!!$('photo').dataset.busy||![16,17].includes(s.dest)||s.photos<=0||rec;
     if(dialog.open && !$('controls').hidden)cameraParameters(s);
 }
-function cameraParameters(s) {
-    for(const [name,title] of Object.entries(labels)) {
-        const setting=s.settings[name],id='setting-'+name;
-        if(!setting) {$(id)?.parentNode.remove(); continue;}
-        let select=$(id);
-        if(!select) {
-            select=document.createElement('select');select.id=id;
-            const label=document.createElement('label');
-            label.append(title,select);$('params').append(label);
-            select.onchange=async()=>{
-                try {await request('set:'+name+':'+select.value);}
-                catch(e){notify(e.message);}
+function cameraSetting(parent,id,name,setting,report=notify) {
+    let select=$(id);
+    if(!setting){select?.parentNode.remove();return;}
+    if(!select) {
+        select=document.createElement('select');select.id=id;
+        const label=document.createElement('label');
+        label.append(labels[name],select);parent.append(label);
+        select.onchange=async()=>{
+            if(!online||select.disabled||sleeping)return;
+            const v=version;
+            select.disabled=true;
+            select.setAttribute('aria-busy','true');
+            try {await request('set:'+name+':'+select.value);}
+            catch(e){
+                if(v===version&&online&&select.isConnected){
+                    select.value=String(status.settings[name]?.value);
+                    report(e.message);
+                }
+            }finally{
+                select.removeAttribute('aria-busy');
+                select.disabled=!status?.settings[name]?.choices.length;
                 select.blur();
-            };
-        }
-        if(document.activeElement===select) continue;
-        const key=JSON.stringify(setting);
-        if(key===select.dataset.key && select.value===String(setting.value))continue;
+            }
+        };
+    }
+    if(document.activeElement===select||select.hasAttribute('aria-busy'))return;
+    const key=JSON.stringify(setting);
+    if(key!==select.dataset.key){
         select.dataset.key=key;
         select.replaceChildren();
-        const list=[...setting.choices];
-        if(!list.includes(setting.value))list.unshift(setting.value);
-        for(const v of list)select.add(new Option(format(name,v),v));
-        select.value=String(setting.value);select.disabled=!setting.choices.length;
+        const choices=[...new Set(setting.choices)];
+        if(!choices.includes(setting.value))choices.unshift(setting.value);
+        for(const v of choices)select.add(new Option(format(name,v),v));
+        select.disabled=!setting.choices.length;
     }
+    // A successful PTP reply does not guarantee that the value actually changed.
+    if(select.value!==String(setting.value))select.value=String(setting.value);
+}
+function cameraParameters(s) {
+    for(const name of Object.keys(labels))
+        cameraSetting($('params'),'setting-'+name,name,s.settings[name]);
 }
 action('rec',async()=>{
     if(!online||pending)return;

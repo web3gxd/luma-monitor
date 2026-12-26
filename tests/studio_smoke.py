@@ -6,6 +6,53 @@ from playwright.sync_api import expect, sync_playwright
 from web_smoke import WEB
 
 
+def check_settings(page):
+    problems = page.evaluate("""async () => {
+        const failed=[], send=request;
+        const show=(value,choices=[100,400,800])=>{
+            displayStatus({online:true,battery:80,settings:{iso:{value,choices}},rec:0,dest:16,photos:10});
+            cameraParameters(status);
+        };
+        try {
+            connected(true);
+            for(const id of ['fast-iso','setting-iso']) {
+                show(100);
+                const box=$(id);
+                let complete,calls=0;
+                request=cmd=>new Promise(r=>{calls++;complete=r;});
+                box.value='800';
+                const writing=box.onchange();
+                show(100);
+                if(!box.disabled||calls!==1)failed.push(id+' busy');
+                complete({online:true});await writing;
+                // The command returned OK, but Sony still reports its old ISO.
+                show(100);
+                if(box.value!=='100'||box.disabled)failed.push(id+' camera ignored');
+                request=async()=>{throw Error('rejected');};
+                box.value='400';await box.onchange();
+                if(box.value!=='100'||box.disabled)failed.push(id+' rejected');
+                show(400,[]);
+                if(!box.disabled||box.value!=='400')failed.push(id+' read only');
+                show(800);
+                if(box.value!=='800'||box.disabled)failed.push(id+' accepted');
+            }
+            $('pNotice').hidden=$('toast').hidden=true;
+            request=()=>new Promise((resolve,reject)=>window.lateReject=reject);
+            $('fast-iso').value='100';
+            const writing=$('fast-iso').onchange();
+            version++;connected(false);connected(true);show(400);
+            lateReject(Error('outdated'));await writing;
+            if($('fast-iso').value!=='400'||$('fast-iso').disabled||!$('pNotice').hidden)
+                failed.push('late reply after reconnect');
+        } finally {
+            connected(false);request=send;
+        }
+        return failed;
+    }""")
+    assert not problems, problems
+    print("PASS Sony settings handle ignored, rejected, read-only and stale commands")
+
+
 def check(page):
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
@@ -143,6 +190,7 @@ def check(page):
     shots.extend(dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=True) for i in range(5, 23))
     page.click("#photoMode")
     expect(caption).to_contain_text("DSC00022.JPG")
+    check_settings(page)
     for i in range(21, 0, -1):
         page.keyboard.press("ArrowLeft")
         expect(caption).to_contain_text(f"DSC{i:05}.JPG")

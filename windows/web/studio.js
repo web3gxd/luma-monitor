@@ -126,27 +126,9 @@ function controls(){
     $('pSony').textContent=online?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     $('pCam').hidden=!online;
     $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||!folderReady||status?.rec===1||changing||writeBlocked;
-    if(online&&status)for(const name of ['shutter','aperture','iso','wb','ev']){
-        const setting=status.settings[name],id='fast-'+name;
-        let select=$(id);
-        if(!setting){select?.parentNode.remove();continue;}
-        if(!select){
-            select=document.createElement('select');select.id=id;
-            const label=document.createElement('label');
-            label.append(labels[name],select);$('pControls').append(label);
-            select.onchange=async()=>{
-                try {await request('set:'+name+':'+select.value);}
-                catch(e){select.dataset.key='';showError(e.message);}
-                select.blur();
-            };
-        }
-        const data=JSON.stringify(setting);
-        if(document.activeElement===select||select.dataset.key===data)continue;
-        select.dataset.key=data;
-        select.replaceChildren();
-        for(const v of new Set([setting.value,...setting.choices]))select.add(new Option(format(name,v),v));
-        select.disabled=!setting.choices.length;
-    }
+    if(!online)$('pControls').replaceChildren();
+    else if(status)for(const name of ['shutter','aperture','iso','wb','ev'])
+        cameraSetting($('pControls'),'fast-'+name,name,status.settings[name],showError);
     caption();
 }
 function releaseThumbnail(id){
