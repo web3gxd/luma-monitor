@@ -135,9 +135,22 @@ public final class PhotoFolderTest {
         assert Files.exists(root.resolve("SONY.ARW")) && Files.exists(root.resolve("SONY_1.JPG"));
     }
 
+    private static void largeRaw(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        byte[] file = new byte[24 * 1024 * 1024 + 777];
+        new java.util.Random(709).nextBytes(file);
+        System.arraycopy(RAW, 0, file, 0, RAW.length);
+        enqueue(camera, "LARGE.ARW", file);
+        enqueue(camera, "LARGE.JPG", JPEG);
+        long start = System.nanoTime();
+        assert folder.command("pull:0", app).contains("\"raw\":true");
+        System.out.printf("24 MiB pair to disk %.1f ms%n", (System.nanoTime()-start)/1e6);
+        assert Arrays.equals(Files.readAllBytes(root.resolve("LARGE.ARW")), file);
+        assert Arrays.equals(Files.readAllBytes(root.resolve("LARGE.JPG")), JPEG);
+    }
+
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -151,6 +164,7 @@ public final class PhotoFolderTest {
                     case "replacedFirst" -> replacedFirst(root, folder, app, camera);
                     case "reopen" -> reopen(root, folder, app, camera);
                     case "unnamed" -> unnamed(root, folder, app, camera);
+                    case "largeRaw" -> largeRaw(root, folder, app, camera);
                     case "delete", "raw", "jpg", "sidecar" -> changedPhoto(test, root, folder, app, camera);
                     default -> throw new AssertionError(test);
                 }

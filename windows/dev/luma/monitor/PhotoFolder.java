@@ -208,7 +208,12 @@ final class PhotoFolder implements AutoCloseable {
         Path dest = root.resolve(base+ext);
         Path temp = Files.createTempFile(root,".luma-",".part");
         try {
-            Files.write(temp,b);
+            // Larger writes reduce Windows I/O calls without another full RAW-sized buffer.
+            int block = 1024 * 1024;
+            try (var out = Files.newOutputStream(temp)) {
+                for (int pos=0; pos<b.length; pos+=block)
+                    out.write(b,pos,Math.min(block,b.length-pos));
+            }
             Files.move(temp,dest);
             waiting = null;
         } finally { Files.deleteIfExists(temp); }
