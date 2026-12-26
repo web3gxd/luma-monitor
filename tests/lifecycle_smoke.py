@@ -5,6 +5,14 @@ from web_smoke import static_site
 
 PROBE = r"""async () => {
     const report={};
+    $('phoneMenu').click();
+    report.backMenu=dialog.open&&handleBack()&&!dialog.open;
+    setLock(true);
+    report.backClean=handleBack()&&!locked;
+    saving=true;
+    report.backSaving=handleBack();
+    saving=false;
+    report.backHome=handleBack()===false;
     const shown=hidden=>{
         Object.defineProperty(document,'hidden',{value:hidden,configurable:true});
         document.dispatchEvent(new Event('visibilitychange'));
@@ -66,6 +74,8 @@ PROBE = r"""async () => {
     const input=makeCanvas(200,100);
     feed(input,200,100);
     report.recovered=$('badge').textContent.includes('LIVE')&&$('warning').hidden;
+    $('freeze').click();
+    report.backFrozen=frozen&&handleBack()&&!frozen&&online;
     request=async()=>{throw Error('offline')};
     await poll(version);
     report.lost=!online&&!$('badge').textContent.includes('LIVE')&&$('rec').hidden;
@@ -98,6 +108,12 @@ PROBE = r"""async () => {
     await start;
     report.cancelledMic=(!starts&&track.stopped&&!recorder)||[starts,track.stopped];
     if(recorder)stopLocal();
+    const pendingMic=$('local').onclick();
+    const late={...track,stopped:false};
+    const cancelBack=handleBack();
+    micResolve({getAudioTracks:()=>[late]});
+    await pendingMic;
+    report.backMic=cancelBack&&late.stopped&&canvasTrack.stopped&&!recorder&&!pendingTake;
     const next=$('local').onclick();
     const audio={...track,stopped:false};
     micResolve({getAudioTracks:()=>[audio]});

@@ -28,6 +28,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
+import android.window.OnBackInvokedDispatcher;
 
 import java.util.UUID;
 
@@ -39,6 +40,7 @@ public final class MainActivity extends Activity {
     private ConnectivityManager networks;
     private ValueCallback<Uri[]> chooser;
     private PermissionRequest microphone;
+    private boolean backPending;
     private static final long GRACE_MS = 10_000;
     private final Handler lifecycle = new Handler(Looper.getMainLooper());
     private long expireAt;
@@ -123,7 +125,24 @@ public final class MainActivity extends Activity {
         web.setWebChromeClient(new Chrome());
         web.addJavascriptInterface(bridge, "Android");
         setContentView(screen);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
         web.loadUrl(LocalPage.HOME);
+    }
+
+    @Override public void onBackPressed() {
+        handleBack();
+    }
+
+    private void handleBack() {
+        if (backPending || isDestroyed()) return;
+        backPending = true;
+        web.evaluateJavascript("window.handleBack?.() === true", result -> {
+            backPending = false;
+            if (!"true".equals(result) && !isDestroyed() && hasWindowFocus()) moveTaskToBack(true);
+        });
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

@@ -539,6 +539,16 @@ function setLock(state) {
     repaint(true);
 }
 action('lock',()=>setLock(true));action('unlock',()=>setLock(false));
+// The Android activity backgrounds the task only when there is nothing to dismiss.
+function handleBack() {
+    if(dialog.open)dialog.close();
+    else if(locked)setLock(false);
+    else if(pendingTake||recorder)stopLocal();
+    else if(saving)notify('Сохраняю файл…');
+    else if(frozen)$('freeze').click();
+    else return false;
+    return true;
+}
 action('zoom',()=>{
     zoom=zoom===1?2:zoom===2?4:1;cx=cy=.5;
     $('zoom').lastChild.textContent=zoom+'×'; pressed('zoom',zoom!==1); repaint();
