@@ -977,6 +977,9 @@ async function stream(v) {
         const start=performance.now();
         if(sleeping||frozen||studio?.review) {
             clearTimeout(signalTimer);
+            // A Sony HTTP stream pushes JPEGs even when we stop pulling them.
+            // Close only its preview socket and keep settings and PTP control.
+            if(source==='wifi')request('pausePreview').catch(()=>{});
             await new Promise(r=>{wakeFrames=r;});
             if(v===version)watchSignal();
             continue;

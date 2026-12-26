@@ -160,6 +160,9 @@ public final class Monitor implements Closeable {
                 parts[0].equals("mf") || parts[0].equals("zoom") ? 2 : 1;
         if (parts.length != expected) throw new IOException("Некорректная команда");
         switch (parts[0]) {
+            case "pausePreview":
+                if (device instanceof Wifi wifi) wifi.pausePreview();
+                return "{}";
             case "status":
                 refresh();
                 break;
