@@ -986,7 +986,7 @@ async function readLiveFrame(codec) {
     return codec?res.arrayBuffer():res.blob();
 }
 async function stream(v) {
-    let bad=0,empty=0,next=0;
+    let bad=0,empty=0,decodeErrors=0,next=0;
     let codec=android && typeof ImageDecoder==='function';
     watchSignal();
     while(v===version&&online) {
@@ -1018,7 +1018,8 @@ async function stream(v) {
                     decoder=new ImageDecoder({type:'image/jpeg',data,transfer:[data.buffer||data]});
                     img=(await decoder.decode()).image;
                 } catch {
-                    codec=false;
+                    // A single truncated JPEG should not retire the fast path for the whole shoot.
+                    if(++decodeErrors>=2)codec=false;
                     continue;
                 } finally {decoder?.close();}
             } else img=await createImageBitmap(data);
@@ -1030,7 +1031,7 @@ async function stream(v) {
                 }
                 try {feed(img,img.displayWidth||img.width,img.displayHeight||img.height);} finally {img.close();}
             } else img.close();
-            bad=empty=0;
+            bad=empty=decodeErrors=0;
             // Compensate timer jitter without queuing frames after a stall.
             const interval=1000/budget.fps;
             next=Math.max(next,start-interval*.25)+interval;

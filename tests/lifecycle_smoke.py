@@ -158,6 +158,30 @@ PROBE = r"""async () => {
 }"""
 
 
+DAMAGED = r"""async () => {
+    const routes=[], closed=[], shown=[], corrupt=new Set([1,3,5,6]);
+    let decoders=0;
+    source='usb';resetView();online=true;frameTime=performance.now();
+    const image=n=>({width:64,height:64,n,close(){closed.push(n);}});
+    window.ImageDecoder=class {
+        async decode(){
+            if(corrupt.has(routes.length))throw new DOMException('truncated JPEG','EncodingError');
+            return {image:image(routes.length)};
+        }
+        close(){decoders++;}
+    };
+    window.createImageBitmap=async ()=>image(routes.length);
+    readLiveFrame=async codec=>{
+        if(routes.length===7){version++;return null;}
+        routes.push(codec);
+        return new Uint8Array(8);
+    };
+    feed=frame=>shown.push(frame.n);
+    await stream(version);clearTimeout(signalTimer);
+    return {routes,closed,shown,decoders};
+}"""
+
+
 PREVIEW = r"""async failure => {
     const report={};
     let fetched=0, requested=0;
@@ -209,6 +233,12 @@ if __name__ == "__main__":
                 print("PASS" if result is True else "FAIL", name, result, flush=True)
             assert not errors, errors
             assert all(value is True for value in results.values()), results
+            page.reload()
+            page.wait_for_function("original.width>1")
+            damaged = page.evaluate(DAMAGED)
+            assert damaged == dict(routes=[True] * 6 + [False], closed=[2, 4, 7],
+                                   shown=[2, 4, 7], decoders=6), damaged
+            print("PASS isolated and repeated JPEG decode failures", flush=True)
             page.add_init_script("window.JpegPreview={}")
             for failure in ("throw", "timeout", "invalid", "size", "short"):
                 page.reload()

@@ -239,6 +239,28 @@ class Pixel:
         assert (Fixture.opened, Fixture.closed, Fixture.controls) == (2, 2, 0)
         print("PASS second renderer loss stopped without a restart loop", flush=True)
 
+    def check_damaged_frame(self):
+        self.guard()
+        result = self.js("""(async()=>{
+                const receiver=JpegPreview.onmessage;
+                let damaged=0;
+                binary=fetched=0;times=[];
+                JpegPreview.onmessage=e=>{
+                    if(e.data.byteLength&&!damaged){
+                        damaged++;
+                        e={data:new Uint8Array([255,216,255,224,1,0,255,217,8,0,0,0]).buffer};
+                    }
+                    receiver(e);
+                };
+                try {
+                    await new Promise(r=>setTimeout(r,2000));
+                    return [damaged, binary, fetched, times.length, online, $('warning').hidden];
+                } finally {JpegPreview.onmessage=receiver;}
+            })()""")
+        damaged, binary, fetched, frames, online, visible = result
+        assert damaged == 1 and binary > 5 and not fetched and frames > 5 and online and visible, result
+        print(f"PASS one damaged JPEG, {frames} frames in 2 s, no fetch fallback", flush=True)
+
     def check_color(self, export):
         from resolve_accuracy import compare, pixels, probe, reference
 
@@ -342,6 +364,7 @@ if __name__ == "__main__":
         print("Simulated USB packets" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
         for profile, direct in runs:
             phone.sample(profile, direct, args.seconds, work)
+        phone.check_damaged_frame()
         if args.recovery:
             phone.recovery(args.recovery, cleanup)
         else:
