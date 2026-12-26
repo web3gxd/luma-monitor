@@ -36,6 +36,7 @@ class Camera(mock_sony.Camera):
 
 class Preview(BaseHTTPRequestHandler):
     opened = active = frames = 0
+    ready = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -50,6 +51,7 @@ class Preview(BaseHTTPRequestHandler):
         Preview.opened += 1
         Preview.active += 1
         try:
+            Preview.ready.wait(2)
             while True:
                 self.wfile.write(self.server.frame)
                 Preview.frames += 1
@@ -63,6 +65,7 @@ class Preview(BaseHTTPRequestHandler):
 def check(page, url):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
+    Preview.ready.set()
     page.goto(url)
     until(page, "original.width>1")
     page.click("#source")
@@ -83,18 +86,26 @@ def check(page, url):
             until(page, "studio.review")
         page.wait_for_timeout(600)
         before = Preview.frames
-        page.wait_for_timeout(1100)
+        page.wait_for_timeout(4100 if mode == "freeze" else 1100)
         delta = Preview.frames-before
         print(mode, "frames during pause:", delta, "HTTP connections:", Preview.active, flush=True)
         assert delta == 0 and Preview.active == 0, mode
         opened = Preview.opened
-        if mode == "freeze":
-            page.click("#freeze")
-        elif mode == "hidden":
-            page.evaluate("delete document.hidden;visibility()")
-        else:
-            page.keyboard.press("l")
+        Preview.ready.clear()
+        try:
+            if mode == "freeze":
+                page.click("#freeze")
+            elif mode == "hidden":
+                page.evaluate("delete document.hidden;visibility()")
+            else:
+                page.keyboard.press("l")
+            assert page.evaluate("""() => $('warning').hidden && $('still').disabled &&
+                !$('badge').textContent.includes('LIVE') &&
+                (!studio || !$('pCaption').firstElementChild.textContent.includes('LIVE'))"""), mode
+        finally:
+            Preview.ready.set()
         until(page, "online&&!frozen&&!sleeping&&!studio?.review&&performance.now()-frameTime<300")
+        until(page, "!$('still').disabled&&$('badge').textContent.includes('LIVE')")
         until(page, "performance.now()-frameTime<300&&$('warning').hidden")
         page.wait_for_timeout(400)
         assert Preview.frames > before and Preview.active == 1 and Preview.opened == opened+1

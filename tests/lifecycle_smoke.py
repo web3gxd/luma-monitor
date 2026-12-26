@@ -66,7 +66,7 @@ PROBE = r"""async () => {
         return {ok:true,status:204};
     };
     window.setTimeout=(fn,ms)=>{delays.push(ms);return timer(fn,0);};
-    frameTime=performance.now()-6000;
+    frameTime=waitingSince=performance.now()-6000;
     await stream(version);
     window.setTimeout=timer;window.fetch=originalFetch;
     report.emptyBackoff=(delays.at(-1)>=200&&delays[0]<=30)||delays;
@@ -158,6 +158,40 @@ PROBE = r"""async () => {
 }"""
 
 
+RESUME = r"""async () => {
+    const report={};
+    const show=hidden=>{
+        Object.defineProperty(document,'hidden',{value:hidden,configurable:true});
+        visibility();
+    };
+    request=async()=>({online:true,settings:{},rec:0,dest:17,photos:10});
+    const frame=makeCanvas(200,100);
+    for(const mode of ['freeze','background']){
+        source='usb';resetView();online=true;
+        feed(frame,200,100);
+        if(mode==='freeze')$('freeze').click();
+        else show(true);
+        frameTime=fpsTime=performance.now()-9000;
+        let release;
+        readLiveFrame=()=>new Promise(r=>release=r);
+        const running=stream(version);
+        if(mode==='freeze')$('freeze').click();
+        else show(false);
+        await Promise.resolve();
+        const badge=$('badge').textContent;
+        report[mode]=(!badge.includes('LIVE')&&$('warning').hidden&&
+            $('still').disabled&&$('local').disabled&&!canFocus())||
+            [badge,$('warning').hidden,$('still').disabled,$('local').disabled,canFocus()];
+        feed(frame,200,100);
+        report[mode+'Resume']=$('badge').textContent.includes('LIVE')&&$('warning').hidden&&
+            !$('still').disabled&&!$('local').disabled&&canFocus();
+        version++;release(null);await running;
+        clearTimeout(pollTimer);clearTimeout(signalTimer);
+    }
+    return report;
+}"""
+
+
 DAMAGED = r"""async () => {
     const routes=[], closed=[], shown=[], corrupt=new Set([1,3,5,6]);
     let decoders=0;
@@ -233,6 +267,11 @@ if __name__ == "__main__":
                 print("PASS" if result is True else "FAIL", name, result, flush=True)
             assert not errors, errors
             assert all(value is True for value in results.values()), results
+            page.reload()
+            page.wait_for_function("original.width>1")
+            resumed = page.evaluate(RESUME)
+            assert all(value is True for value in resumed.values()), resumed
+            print("PASS fresh frame required after freeze and background", flush=True)
             page.reload()
             page.wait_for_function("original.width>1")
             damaged = page.evaluate(DAMAGED)

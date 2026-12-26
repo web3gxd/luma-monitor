@@ -116,7 +116,7 @@ function filtered(){
 function caption(){
     const shot=review&&current();
     const [badge,text]=$('pCaption').children;
-    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):!$('warning').hidden?$('badge').textContent:
+    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):waitingSince||!$('warning').hidden?$('badge').textContent:
         online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
     text.textContent=shot?shot.name+'   '+img.naturalWidth+' × '+img.naturalHeight+
         (shot.rating<0?'   XMP защищён':''):!folder?'Выбери папку съёмки':!online?'Просмотр папки':status?.dest!==17?'Для передачи установи PC+Camera на Sony':'ZV-E10   ·   '+(status.battery>=0?status.battery+'%':'')+'   ·   '+status.photos+' кадров на SD';
@@ -274,7 +274,7 @@ function live(){
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;
     mask.width=1;mask.height=1;
-    frameTime=performance.now();resumeFrames();
+    resumeLive();
     renderRoll();repaint(true);
 }
 async function openShot(shot,automatic=false){
@@ -499,6 +499,7 @@ async function closeStudio(){
         changing=false;panel.inert=false;controls();
     }
     run++;clearTimeout(tick);stopTimer();opening?.controller.abort();opening=null;
+    const wasReview=review;
     studio=null;panel.hidden=true;document.body.classList.remove('studio');
     review=clean=false;panel.classList.remove('pClean');
     if(objectUrl)URL.revokeObjectURL(objectUrl);
@@ -508,7 +509,8 @@ async function closeStudio(){
     $('pFolderName').textContent='Выбрать папку';
     if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});
-    frameTime=performance.now();resumeFrames();repaint(true);
+    if(wasReview)resumeLive();
+    repaint(true);
 }
 action('pBack',closeStudio);
 window.addEventListener('beforeunload',event=>{

@@ -156,7 +156,7 @@ const effect=makeCanvas(1,1).getContext('2d',{willReadFrequently:true});
 const guide=$('guides').getContext('2d');
 const view=$('view'), stage=$('stage');
 let source='demo', version=0, frameTime=0, lastMeter=-1e4, lastInspect=0, fps=0, frames=0, fpsTime=0;
-let pollTimer, polling, signalTimer, sleeping=false;
+let pollTimer, polling, signalTimer, waitingSince=0, sleeping=false;
 let opt={}, lut=null, reference=null, compare=null, divide=.5, inspector=false;
 let zoom=1, cx=.5, cy=.5, pointer=[.5,.5], drag=null, frozen=false, afPoint=null;
 let online=false, pending=null, status=null, locked=false, mediaUrl, recorder=null, working=false;
@@ -485,7 +485,8 @@ function feed(image,w,h) {
         fps=Math.round(frames*1000/(frameTime-fpsTime));frames=0;fpsTime=frameTime;
     }
     if(changed||frames===0&&!mobile)$('pixels').textContent=w+'×'+h+(['demo','image'].includes(source)||!fps?'':'  '+fps+' fps');
-    if(!$('warning').hidden){
+    if(waitingSince||!$('warning').hidden){
+        waitingSince=0;
         $('warning').hidden=true;
         sourceBadge();localControls();studio?.update();
         if(online)watchSignal();
@@ -502,18 +503,19 @@ function resetCompare() {
     compare=null; $('split').hidden=true;pressed('compare',false);
 }
 function sourceBadge() {
-    $('badge').textContent=frozen?'СТОП-КАДР':
+    $('badge').textContent=frozen?'СТОП-КАДР':waitingSince?'ОЖИДАНИЕ':
         {demo:'ДЕМО',image:'ФОТО',file:'МЕДИА',uvc:'USB VIDEO',usb:'USB · LIVE',wifi:'WI-FI · LIVE'}[source];
     $('badge').hidden=!frozen&&!opt.osd&&source!=='demo';
 }
 function localControls() {
-    const unavailable=['image','demo'].includes(source)||!$('warning').hidden;
+    const waiting=!!waitingSince||!$('warning').hidden;
+    const unavailable=['image','demo'].includes(source)||waiting;
     $('local').disabled=!!pendingTake||(recorder?recorder.state==='inactive':unavailable||frozen);
     $('freeze').disabled=$('mic').disabled=unavailable||!!pendingTake||!!recorder;
-    $('still').disabled=!$('warning').hidden;
+    $('still').disabled=waiting;
 }
 function resetView() {
-    zoom=1;cx=cy=.5;frozen=false;
+    zoom=1;cx=cy=.5;frozen=false;waitingSince=0;
     drag=afPoint=null;pointer=[.5,.5];
     resetCompare();
     pressed('freeze',false);pressed('zoom',false);
@@ -560,8 +562,8 @@ action('freeze',()=>{
     drag=afPoint=null;
     frozen=!frozen;pressed('freeze',frozen);
     if(frozen)repaint(true);
-    else resumeFrames();
-    sourceBadge();localControls();
+    if(!frozen&&online)resumeLive();
+    else {sourceBadge();localControls();}
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));
 });
 action('compare',()=>{
@@ -575,7 +577,7 @@ function position(e) {
     const box=view.getBoundingClientRect();
     return [(e.clientX-box.left)/box.width,(e.clientY-box.top)/box.height].map(n=>Math.max(0,Math.min(1,n)));
 }
-const canFocus=()=>online&&!sleeping&&!locked&&!compare&&!inspector&&!frozen&&$('warning').hidden;
+const canFocus=()=>online&&!waitingSince&&!sleeping&&!locked&&!compare&&!inspector&&!frozen&&$('warning').hidden;
 const moved=(e,d)=>Math.hypot(e.clientX-d.left,e.clientY-d.top)>8;
 view.onpointerdown=e=>{
     if(locked||!e.isPrimary||e.button!==0){drag=null;return;}
@@ -854,6 +856,7 @@ function savedCameras() {
 action('source',()=>{savedCameras();modal('sources','Источник сигнала');});
 action('media',()=>modal('files','Медиа'));
 function hint(text,label='НЕТ СИГНАЛА') {
+    waitingSince=0;
     if(!$('warning').hidden&&$('warning').textContent===text)return;
     drag=null;
     if(afPoint){afPoint=null;guides();}
@@ -926,7 +929,7 @@ async function changeSource(mode) {
 function watchSignal() {
     clearTimeout(signalTimer);
     if(!online||sleeping||frozen||studio?.review)return;
-    const remaining=4000-(performance.now()-frameTime);
+    const remaining=4000-(performance.now()-(waitingSince||frameTime));
     if(remaining>0)signalTimer=setTimeout(watchSignal,Math.ceil(remaining));
     else hint('Нет свежего кадра · Проверь режим Sony');
 }
@@ -953,6 +956,15 @@ let wakeFrames=null;
 function resumeFrames(){
     if(wakeFrames)wakeFrames();
     wakeFrames=null;
+}
+// A pause is not a transport timeout. Keep the last frame visible but do not
+// expose it as live input until a new frame has actually been decoded.
+function resumeLive(){
+    if(!online||sleeping||frozen||studio?.review)return;
+    waitingSince=fpsTime=performance.now();
+    frames=fps=0;
+    sourceBadge();localControls();studio?.update();
+    watchSignal();resumeFrames();
 }
 // Use one outstanding JPEG per WebView. A late reply after a timeout must
 // never appear in a later camera session, so retire the channel on failure.
@@ -997,7 +1009,6 @@ async function stream(v) {
             // Close only its preview socket and keep settings and PTP control.
             if(source==='wifi')request('pausePreview').catch(()=>{});
             await new Promise(r=>{wakeFrames=r;});
-            if(v===version)watchSignal();
             continue;
         }
         try{
@@ -1266,7 +1277,7 @@ action('local',async()=>{
     if(recorder){stopLocal();return;}
     if(pendingTake||sleeping)return;
     if(!window.MediaRecorder||!original.captureStream)throw Error('Обнови браузер или Android System WebView');
-    if(frozen||original.width===1||!$('warning').hidden)throw Error('Нужен активный видеосигнал');
+    if(frozen||waitingSince||original.width===1||!$('warning').hidden)throw Error('Нужен активный видеосигнал');
     const mime=['video/webm;codecs=vp8'+(wantMic?',opus':''),'video/webm','video/mp4'].find(m=>MediaRecorder.isTypeSupported(m));
     if(!mime)throw Error('Системный видеокодек недоступен');
     const stream=pendingTake=original.captureStream(budget.fps);
@@ -1333,8 +1344,8 @@ function visibility(){
     }else{
         if(resumeFile)video.play().catch(()=>{});
         resumeFile=false;
-        resumeFrames();
-        if(online){clearTimeout(pollTimer);watchSignal();poll(version);}
+        resumeLive();
+        if(online){clearTimeout(pollTimer);poll(version);}
     }
 }
 document.addEventListener('visibilitychange',visibility);
