@@ -239,13 +239,8 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
 
     private final class Preview {
         final AtomicReference<Jpeg> latest = new AtomicReference<>();
-        final PreviewBuffer buffers;
         volatile HttpURLConnection http;
         volatile boolean usePtp;
-
-        Preview(boolean streamed) {
-            buffers = streamed ? pool : null;
-        }
 
         private HttpURLConnection get(String url) throws IOException {
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
@@ -285,8 +280,8 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
                 String url = preview != null ? preview : "http://" + host + ":60152/liveviewstream";
                 try (DataInputStream stream = new DataInputStream(new BufferedInputStream(get(url).getInputStream()))) {
                     while (reader == this && !command.isClosed()) {
-                        Jpeg dropped = latest.getAndSet(readFrame(stream, buffers));
-                        if (buffers != null && dropped != null) buffers.recycle(dropped.data);
+                        Jpeg dropped = latest.getAndSet(readFrame(stream, pool));
+                        if (dropped != null) pool.recycle(dropped.data);
                     }
                 }
             } catch (IOException failure) {
@@ -325,31 +320,44 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         return new Jpeg(jpeg, size);
     }
 
-    private Preview preview(boolean streamed) throws IOException {
-        if (command.isClosed()) throw new IOException("Соединение с Sony закрыто");
-        Preview active = reader;
-        if (active == null) {
-            active = new Preview(streamed);
-            reader = active;
-            background("Sony preview", active::receiveFrames);
-        }
-        return active;
+    private InputStream objectFrame() throws IOException {
+        byte[] data = exchange(0x1009, null, new int[]{0xFFFFC002}, true, 0);
+        return pool.jpeg(data, received);
     }
 
     @Override public synchronized byte[] frame() throws IOException {
-        Preview active = preview(false);
-        Jpeg frame = active.latest.getAndSet(null);
-        if (frame == null) return active.usePtp ? Transport.super.frame() : null;
-        return frame.data.length == frame.length ? frame.data : Arrays.copyOf(frame.data, frame.length);
+        try (InputStream jpeg = frameStream()) {
+            if (jpeg == null) return null;
+            byte[] copy = new byte[jpeg.available()];
+            new DataInputStream(jpeg).readFully(copy);
+            return copy;
+        }
     }
 
     @Override public synchronized InputStream frameStream() throws IOException {
-        Preview active = preview(true);
+        if (command.isClosed()) throw new IOException("Соединение с Sony закрыто");
+        Preview active = reader;
+        if (active == null) {
+            active = new Preview();
+            // Prefer a URL advertised in D278. Otherwise the existing PTP
+            // connection can give us a frame before either HTTP timeout.
+            if (preview == null) {
+                try {
+                    InputStream first = objectFrame();
+                    if (first != null) {
+                        active.usePtp = true;
+                        reader = active;
+                        return first;
+                    }
+                } catch (PtpError unsupported) { /* Try the HTTP endpoint. */ }
+            }
+            reader = active;
+            background("Sony preview", active::receiveFrames);
+            return null;
+        }
         Jpeg frame = active.latest.getAndSet(null);
         if (frame != null) return pool.open(frame.data, 0, frame.length);
-        if (!active.usePtp) return null;
-        byte[] data = exchange(0x1009, null, new int[]{0xFFFFC002}, true, 0);
-        return pool.jpeg(data, received);
+        return active.usePtp ? objectFrame() : null;
     }
 
     @Override public void close() {

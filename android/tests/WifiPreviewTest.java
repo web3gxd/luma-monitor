@@ -10,6 +10,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.FutureTask;
 
@@ -72,8 +73,64 @@ public final class WifiPreviewTest {
         return frame;
     }
 
+    private static void unadvertised(InetAddress loop) throws Exception {
+        try (ServerSocket ptp = new ServerSocket(0, 2, loop);
+             ServerSocket http = new ServerSocket(60152, 1, loop)) {
+            http.setSoTimeout(7000);
+            ptp.setSoTimeout(7000);
+            FutureTask<Void> task = new FutureTask<>(() -> {
+                try (Socket control = ptp.accept()) {
+                    accept(control);
+                    control.getOutputStream().write(bytes(12).putInt(12).putInt(2).putInt(21).array());
+                    try (Socket events = ptp.accept()) {
+                        accept(events);
+                        events.getOutputStream().write(bytes(8).putInt(8).putInt(4).array());
+                        for (int id=0;id<2;id++) {
+                            accept(control);
+                            byte[] jpeg = {-1,-40,-1,(byte)(10+id),-1,-39};
+                            control.getOutputStream().write(bytes(20+12+jpeg.length+14)
+                                    .putInt(20).putInt(9).putInt(id).putLong(jpeg.length)
+                                    .putInt(12+jpeg.length).putInt(12).putInt(id).put(jpeg)
+                                    .putInt(14).putInt(7).putShort((short)0x2001).putInt(id).array());
+                        }
+                        accept(control);
+                        control.getOutputStream().write(bytes(14).putInt(14).putInt(7)
+                                .putShort((short)0x2009).putInt(2).array());
+                        try (Socket response = http.accept()) {
+                            response.setSoTimeout(5000);
+                            var in = new java.io.BufferedReader(new java.io.InputStreamReader(
+                                    response.getInputStream(),StandardCharsets.US_ASCII));
+                            while (!in.readLine().isEmpty()) {}
+                            response.getOutputStream().write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                                    .getBytes(StandardCharsets.US_ASCII));
+                            response.getOutputStream().write(bytes(22).putInt(16).putInt(6).putLong(0)
+                                    .put(new byte[]{-1,-40,-1,12,-1,-39}).array());
+                        }
+                        if (control.getInputStream().read() != -1) throw new AssertionError();
+                    }
+                }
+                return null;
+            });
+            new Thread(task).start();
+            try (Wifi wifi = new Wifi(new InetSocketAddress(loop,ptp.getLocalPort()),UUID.randomUUID())) {
+                for (int tag=10;tag<12;tag++) {
+                    try (InputStream frame = wifi.frameStream()) {
+                        if (frame == null || frame.readAllBytes()[3] != tag)
+                            throw new AssertionError("Healthy GetObject delayed by HTTP discovery");
+                    }
+                }
+                wifi.pausePreview();
+                try (InputStream frame = next(wifi)) {
+                    if (frame.readAllBytes()[3] != 12) throw new AssertionError("Missing HTTP fallback");
+                }
+            }
+            task.get();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         InetAddress loop = InetAddress.getByName("127.0.0.1");
+        unadvertised(loop);
         try (ServerSocket ptp = new ServerSocket(0, 2, loop); ServerSocket http = new ServerSocket(60152, 1, loop)) {
             ptp.setSoTimeout(7000);
             http.setSoTimeout(7000);
