@@ -1114,6 +1114,17 @@ action('uvc',async()=>{
 
 
 let wantMic=false, saving=false, startedAt=0, takeTimer;
+const takeLimit=256*1024*1024;
+async function encodeChunk(part) {
+    if(typeof Uint8Array.prototype.toBase64==='function')
+        return new Uint8Array(await part.arrayBuffer()).toBase64();
+    return new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result.slice(reader.result.indexOf(',')+1));
+        reader.onerror=reader.onabort=()=>reject(Error('Не удалось прочитать фрагмент записи'));
+        reader.readAsDataURL(part);
+    });
+}
 function filename(ext) {
     return 'LUMA-'+new Date().toISOString().replace(/[:.]/g,'-')+'.'+ext;
 }
@@ -1127,18 +1138,23 @@ async function save(blob,name) {
     }
     if(saving)throw Error('Дождись сохранения предыдущего файла');
     saving=true;
+    let writing=false;
     try {
         if(!Android.begin(name,blob.type))throw Error('Не удалось создать файл');
-        const stride=192*1024;
+        writing=true;
+        // 384 KiB encodes to exactly the bridge's 524288-character limit.
+        const stride=384*1024;
         for(let i=0;i<blob.size;i+=stride) {
-            const bytes=new Uint8Array(await blob.slice(i,i+stride).arrayBuffer());
-            let binary='';
-            for(let j=0;j<bytes.length;j+=8192)binary+=String.fromCharCode(...bytes.subarray(j,j+8192));
-            if(!Android.chunk(btoa(binary)))throw Error('Ошибка записи файла');
+            const encoded=await encodeChunk(blob.slice(i,i+stride));
+            if(!Android.chunk(encoded))throw Error('Ошибка записи файла');
         }
         if(!Android.finish())throw Error('Проверь свободное место в загрузках');
+        writing=false;
         notify('Сохранено · '+name);
-    }finally{saving=false;}
+    }finally{
+        saving=false;
+        if(writing)Android.cancel();
+    }
 }
 action('still',async()=>{
     if(original.width===1)throw Error('Нет кадра');
@@ -1149,15 +1165,44 @@ action('mic',()=>{
     wantMic=!wantMic;pressed('mic',wantMic);icon($('mic'),wantMic?'mic':'mute');
     notify(wantMic?'При старте записи включится микрофон':'Запись без звука');
 });
-function addTake(blob,name) {
+function trimTakes() {
+    const rows=[...$('takes').children];
+    let count=0,bytes=0;
+    for(const row of rows)if(row.dataset.pending){
+        count++;bytes+=Number(row.dataset.bytes);
+    }
+    for(const row of rows)if(!row.dataset.pending){
+        count++;bytes+=Number(row.dataset.bytes);
+        if(count>6||count>1&&bytes>takeLimit)row.remove();
+    }
+}
+async function addTake(blob,name) {
     const row=document.createElement('div');row.className='row';
+    row.dataset.bytes=blob.size;row.dataset.pending='saving';
     const play=document.createElement('button'),download=document.createElement('button');
     play.textContent=name.slice(11,23)+' · '+(blob.size/1048576).toFixed(1)+' МБ';
     icon(play,'play');play.onclick=()=>openFile(blob).catch(e=>notify(e.message));
     download.title='Сохранить копию';icon(download,'save');
-    download.onclick=()=>save(blob,name).catch(e=>notify(e.message));
+    download.onclick=async()=>{
+        if(download.disabled)return;
+        download.disabled=true;
+        try {
+            await save(blob,name);
+            delete row.dataset.pending;
+            download.title='Сохранить копию';
+        }catch(e){
+            if(row.dataset.pending) {
+                row.dataset.pending='failed';
+                download.title='Повторить сохранение';
+            }
+            notify(e.message+' · Копия в «Медиа»');
+        }finally{
+            download.setAttribute('aria-label',download.title);
+            download.disabled=false;trimTakes();
+        }
+    };
     row.append(play,download);$('takes').prepend(row);
-    if($('takes').children.length>6)$('takes').lastChild.remove();
+    await download.onclick();
 }
 action('local',async()=>{
     if(recorder){stopLocal();return;}
@@ -1182,7 +1227,7 @@ action('local',async()=>{
         rec.ondataavailable=e=>{
             if(!e.data.size)return;
             parts.push(e.data);total+=e.data.size;
-            if(total>256*1024*1024&&rec.state==='recording') {
+            if(total>=takeLimit&&rec.state==='recording') {
                 notify('Достигнут лимит дубля 256 МБ. Сохраняю файл');stopLocal();
             }
         };
@@ -1197,10 +1242,10 @@ action('local',async()=>{
             localControls();
             if(document.hidden)visibility();
             const blob=new Blob(parts,{type:mime.split(';')[0]});
+            parts.length=0;
             if(!blob.size){notify('Кадры не записаны');return;}
             const name=filename(mime.includes('mp4')?'mp4':'webm');
-            addTake(blob,name);
-            try{await save(blob,name);}catch(e){notify(e.message+' · Копия в «Медиа»');}
+            await addTake(blob,name);
         };
         rec.start(1000);recorder=rec;
         startedAt=Date.now();
@@ -1234,7 +1279,9 @@ function visibility(){
 }
 document.addEventListener('visibilitychange',visibility);
 window.addEventListener('beforeunload',event=>{
-    if(recorder||saving){event.preventDefault();event.returnValue='';}
+    if(recorder||saving||$('takes').querySelector('[data-pending]')){
+        event.preventDefault();event.returnValue='';
+    }
 });
 window.addEventListener('pagehide',()=>{
     version++;clearTimeout(pollTimer);clearTimeout(signalTimer);resumeFrames();

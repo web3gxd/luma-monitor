@@ -81,6 +81,8 @@ input{accent-color:var(--lime)}
 input[type=checkbox]{width:17px;height:17px;margin:0}
 input[type=range]{margin-left:auto;width:42%}
 #takes button{font:12px var(--mono)}
+#takes [data-pending=failed] button{color:#ffd392}
+#takes [data-pending=failed] button:last-child:after{content:'Повторить'}
 @media(max-height:700px),(max-width:1000px){
     header,footer{min-height:49px;gap:3px;padding:0 9px}
     .brand{margin-right:8px;font-size:16px;gap:6px}

@@ -115,10 +115,10 @@ final class AndroidBridge {
         }
     }
 
-    synchronized void cancel() {
+    @JavascriptInterface public synchronized void cancel() {
         try {
             if (output != null) output.close();
-        } catch (IOException ignored) {}
+        } catch (IOException | RuntimeException ignored) {}
         try {
             if (pending != null) resolver.delete(pending, null, null);
             if (legacy != null) Files.deleteIfExists(legacy.toPath());
