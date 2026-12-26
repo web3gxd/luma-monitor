@@ -78,7 +78,7 @@ let img=$('pImage'),opening=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false;
-const edits=new Map();
+const edits=new Map(),thumbnails=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
 let prefs={charts:true,clip:false};
@@ -149,6 +149,13 @@ function controls(){
     }
     caption();
 }
+function releaseThumbnail(id){
+    const button=thumbnails.get(id);
+    button.loading?.abort();
+    if(button.firstChild.src)URL.revokeObjectURL(button.firstChild.src);
+    button.remove();
+    thumbnails.delete(id);
+}
 function renderRoll(){
     const list=filtered(),pos=list.findIndex(i=>i.id===selected);
     $('pStrip').hidden=!items.length;
@@ -160,12 +167,10 @@ function renderRoll(){
     const n=online&&innerWidth<1400?5:7;
     const start=Math.max(0,Math.min(list.length-n,(pos<0?list.length:pos)-Math.floor(n/2)));
     const visible=list.slice(start,start+n);
-    for(const button of [...roll.children])if(!visible.some(i=>i.id===button.photoId)){
-        if(button.firstChild.src)URL.revokeObjectURL(button.firstChild.src);
-        button.remove();
-    }
+    for(const button of [...roll.children])if(!visible.some(i=>i.id===button.photoId))button.remove();
+    let slot=0;
     for(const item of visible){
-        let button=[...roll.children].find(b=>b.photoId===item.id);
+        let button=thumbnails.get(item.id);
         if(!button){
             button=document.createElement('button');button.photoId=item.id;
             if(review&&item.id===selected){
@@ -177,21 +182,26 @@ function renderRoll(){
             }else{
                 const thumb=new Image();thumb.alt='';
                 button.append(thumb);
-                image('thumb:'+item.id).then(url=>{
-                    if(!button.isConnected)URL.revokeObjectURL(url);
+                button.loading=new AbortController();
+                image('thumb:'+item.id,button.loading.signal).then(url=>{
+                    if(thumbnails.get(item.id)!==button)URL.revokeObjectURL(url);
                     else thumb.src=url;
-                }).catch(()=>{});
+                }).catch(()=>{}).finally(()=>button.loading=null);
             }
             button.append(document.createElement('i'));
             button.title=item.name;
             button.onclick=()=>openShot(item);
-            roll.append(button);
         }
+        thumbnails.delete(item.id);
+        thumbnails.set(item.id,button);
         const m=mark(item);
         button.classList.toggle('active',review&&selected===item.id);
         button.lastChild.textContent=(m.pick>0?'⚑ ':m.pick<0?'× ':'')+(m.rating>0?m.rating+'★':'')+(edits.has(item.id)?' •':'');
-        roll.append(button);
+        if(roll.children[slot]!==button)roll.insertBefore(button,roll.children[slot]||null);
+        slot++;
     }
+    // Two strips of small previews, never a cache of full-resolution captures.
+    while(thumbnails.size>14)releaseThumbnail(thumbnails.keys().next().value);
     const active=current(),m=active&&mark(active);
     for(const [id,p] of [['pPick',1],['pReset',0],['pReject',-1]]){
         pressed(id,review&&m?.pick===p);
@@ -418,6 +428,7 @@ async function sync(choose=false){
         const data=await fetching;
         if(!studio||session!==run||!data.items)return;
         const changed=folder!==data.folder;
+        if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
         const ids=new Set(items.map(i=>i.id));
         if(choose&&data.folder&&data.folder===folder)ids.clear();
         if(!changed&&edits.size){
@@ -478,6 +489,7 @@ async function closeStudio(){
     review=clean=false;panel.classList.remove('pClean');
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
+    for(const id of thumbnails.keys())releaseThumbnail(id);
     edits.clear();items=[];selected=null;rev=0;folder='';renderRoll();
     $('pFolderName').textContent='Выбрать папку';
     if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});

@@ -11,7 +11,14 @@ def check(page):
     errors = []
     saved = []
     thumbs = []
+    blocked = True
     page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("""{
+        const make=URL.createObjectURL,free=URL.revokeObjectURL;
+        window.urls=new Set();
+        URL.createObjectURL=b=>{const url=make(b);urls.add(url);return url;};
+        URL.revokeObjectURL=url=>{urls.delete(url);free(url);};
+    }""")
 
     def serve(route):
         url = urlsplit(route.request.url)
@@ -23,7 +30,7 @@ def check(page):
                 return route.fulfill(path=WEB / "teton.jpg")
             if cmd == "list:0":
                 return route.fulfill(json=dict(folder="Test", revision=1, items=shots))
-            if cmd == "end":
+            if cmd == "end" and blocked:
                 return route.fulfill(json={"error": "Pending write", "pending": True})
             if cmd.startswith("rate:"):
                 saved.append(cmd)
@@ -60,6 +67,17 @@ def check(page):
     expect(caption).to_contain_text("DSC00004.JPG")
     assert "thumb:4" not in thumbs, "Decoded the same capture twice"
     print("PASS rapid navigation and reuse of the active JPEG")
+    loaded = """[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)"""
+    page.wait_for_function(loaded)
+    initial = len(thumbs)
+    for _ in range(4):
+        page.select_option("#pFilter", "best")
+        expect(page.locator(".roll button")).to_have_count(0)
+        page.select_option("#pFilter", "all")
+        expect(page.locator(".roll button")).to_have_count(4)
+        page.wait_for_function(loaded)
+    assert len(thumbs) == initial, (initial, len(thumbs))
+    print("PASS no repeated thumbnail requests across four filter cycles")
     page.keyboard.press("p")
     page.keyboard.press("5")
     page.keyboard.press("ArrowLeft")
@@ -85,6 +103,24 @@ def check(page):
     expect(page.locator("#studio")).to_be_visible()
     assert not errors, errors
     print("PASS stay in photo mode if a write is pending")
+    blocked = False
+    page.click("#pBack")
+    expect(page.locator("#studio")).to_be_hidden()
+    page.wait_for_function("urls.size===0")
+
+    shots.extend(dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=True) for i in range(5, 23))
+    page.click("#photoMode")
+    expect(caption).to_contain_text("DSC00022.JPG")
+    for i in range(21, 0, -1):
+        page.keyboard.press("ArrowLeft")
+        expect(caption).to_contain_text(f"DSC{i:05}.JPG")
+        page.wait_for_function(loaded)
+        assert page.evaluate("urls.size<=15")
+    page.click("#pBack")
+    expect(page.locator("#studio")).to_be_hidden()
+    page.wait_for_function("urls.size===0")
+    assert not errors, errors
+    print("PASS bounded thumbnail cache and release of all URLs across sessions")
 
 
 if __name__ == "__main__":

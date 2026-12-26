@@ -125,7 +125,7 @@ def check(p, url, root, ip):
         return box('pStrip').right < box('pCam').left && box('pCam').right <= innerWidth &&
           Math.abs(box('pSurface').width-innerWidth)<1 && Math.abs(box('pSurface').height-innerHeight)<1;
     }""")
-    p.wait_for_timeout(500)
+    p.wait_for_function("[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
     p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
