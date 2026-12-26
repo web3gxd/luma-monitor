@@ -148,9 +148,32 @@ public final class PhotoFolderTest {
         assert Arrays.equals(Files.readAllBytes(root.resolve("LARGE.JPG")), JPEG);
     }
 
+    private static void catalogue(Path root, PhotoFolder folder, Monitor app) throws Exception {
+        assert PhotoFolder.quote("A\\B \"Кадр\"\n\t").equals("\"A\\\\B \\\"Кадр\\\"  \"");
+        folder.close();
+        for (int i=0; i<128; i++) {
+            Files.write(root.resolve("Кадр "+i+".jpeg"), JPEG);
+            Files.write(root.resolve("Кадр "+i+".ARW"), RAW);
+        }
+        folder.open(root);
+        String list = folder.command("list:0", app);
+        assert list.split("\"rating\":0,\"pick\":0,\"raw\":true", -1).length == 129;
+        assert list.contains("\"name\":\"Кадр 127.jpeg\"");
+        folder.command("rate:1:5:1", app);
+        folder.close();
+        Files.writeString(root.resolve("foreign.xmp"), "Other editor");
+        Files.write(root.resolve("foreign.JPG"), JPEG);
+        folder.open(root);
+        String restored = folder.command("list:0", app);
+        assert restored.split("\"rating\":5,\"pick\":1", -1).length == 2;
+        assert restored.contains("\"name\":\"foreign.JPG\",\"rating\":-1");
+        String rev = restored.split("\"revision\":")[1].split(",")[0];
+        assert folder.command("list:"+rev, app).equals("{}");
+    }
+
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -165,6 +188,7 @@ public final class PhotoFolderTest {
                     case "reopen" -> reopen(root, folder, app, camera);
                     case "unnamed" -> unnamed(root, folder, app, camera);
                     case "largeRaw" -> largeRaw(root, folder, app, camera);
+                    case "catalogue" -> catalogue(root, folder, app);
                     case "delete", "raw", "jpg", "sidecar" -> changedPhoto(test, root, folder, app, camera);
                     default -> throw new AssertionError(test);
                 }

@@ -38,6 +38,7 @@ final class PhotoFolder implements AutoCloseable {
     private final Set<Path> published = new HashSet<>();
     private final Map<Long,byte[]> cache = new LinkedHashMap<>();
     private record Rating(int stars, int pick) {}
+    private static final Rating UNRATED = new Rating(0,0);
     private final Map<Long,Rating> ratings = new HashMap<>();
     private Monitor.PhotoFile waiting;
     private long dirty;
@@ -47,7 +48,19 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     static String quote(String s) {
-        return "\"" + s.replace("\\","\\\\").replace("\"","\\\"").replaceAll("[\\x00-\\x1f]"," ") + "\"";
+        StringBuilder text = new StringBuilder(s.length()+2);
+        appendQuoted(text,s);
+        return text.toString();
+    }
+
+    private static void appendQuoted(StringBuilder text, String value) {
+        text.append('"');
+        for (int i=0; i<value.length(); i++) {
+            char c = value.charAt(i);
+            if (c=='\\' || c=='"') text.append('\\');
+            text.append(c<' ' ? ' ' : c);
+        }
+        text.append('"');
     }
 
     private void choose() throws Exception {
@@ -89,9 +102,11 @@ final class PhotoFolder implements AutoCloseable {
         Map<String,Shot> previous = new HashMap<>();
         for (Shot shot : shots.values()) previous.put(stem(shot.jpg.name()),shot);
         Map<String,Asset> jpgs = new HashMap<>(), raws = new HashMap<>();
+        Set<String> sidecars = new HashSet<>();
         try (DirectoryStream<Path> files = Files.newDirectoryStream(root)) {
             for (Path file : files) {
                 String name = file.getFileName().toString().toUpperCase(Locale.ROOT);
+                if (name.endsWith(".XMP")) sidecars.add(stem(name));
                 boolean raw = name.endsWith(".ARW");
                 if (!raw && !name.endsWith(".JPEG") && !name.endsWith(".JPG")) continue;
                 Asset asset = Asset.read(file);
@@ -113,7 +128,10 @@ final class PhotoFolder implements AutoCloseable {
         for (Shot shot : next.values()) if (shot.raw != null) singles--;
         if (!shots.equals(next) || rawOnly!=singles) {
             ratings.keySet().retainAll(next.keySet());
-            for (Shot shot : next.values()) ratings.computeIfAbsent(shot.id, ignored -> readRating(shot));
+            for (Shot shot : next.values()) {
+                if (!ratings.containsKey(shot.id))
+                    ratings.put(shot.id, sidecars.contains(stem(shot.jpg.name())) ? readRating(shot) : UNRATED);
+            }
             rawOnly = singles;
             shots.clear();
             shots.putAll(next);
@@ -139,7 +157,7 @@ final class PhotoFolder implements AutoCloseable {
 
     private static Rating readRating(Shot s) {
         Path file=sidecar(s);
-        if (!Files.exists(file,LinkOption.NOFOLLOW_LINKS)) return new Rating(0,0);
+        if (!Files.exists(file,LinkOption.NOFOLLOW_LINKS)) return UNRATED;
         try {
             if (Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) && Files.size(file)<1024) {
                 String text=Files.readString(file);
@@ -297,15 +315,18 @@ final class PhotoFolder implements AutoCloseable {
         }
         updates();
         if (cmd.endsWith(":"+revision) && latest.isEmpty()) return "{}";
-        StringBuilder json = new StringBuilder("{\"folder\":").append(quote(root.toString()))
+        StringBuilder json = new StringBuilder(160 + Math.min(shots.size(),65536)*64);
+        json.append("{\"folder\":").append(quote(root.toString()))
             .append(",\"revision\":").append(revision).append(",\"saved\":").append(quote(latest))
             .append(",\"rawOnly\":").append(rawOnly).append(",\"items\":[");
         for (Shot shot : shots.values().stream().sorted(Comparator.comparing((Shot s)->s.jpg.modified)
                 .thenComparing(s->s.jpg.name())).toList()) {
             if (json.charAt(json.length()-1)!='[') json.append(',');
-            json.append("{\"id\":").append(shot.id).append(",\"name\":").append(quote(shot.jpg.name()))
-                .append(",\"rating\":").append(ratings.get(shot.id).stars).append(",\"pick\":")
-                .append(ratings.get(shot.id).pick).append(",\"raw\":").append(shot.raw!=null).append('}');
+            Rating mark = ratings.get(shot.id);
+            json.append("{\"id\":").append(shot.id).append(",\"name\":");
+            appendQuoted(json,shot.jpg.name());
+            json.append(",\"rating\":").append(mark.stars).append(",\"pick\":")
+                .append(mark.pick).append(",\"raw\":").append(shot.raw!=null).append('}');
         }
         return json.append("]}").toString();
     }
