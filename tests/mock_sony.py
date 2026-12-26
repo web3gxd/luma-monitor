@@ -2,6 +2,7 @@
 import argparse
 import ipaddress
 from pathlib import Path
+import select
 import socketserver
 from struct import pack, unpack, unpack_from, error as StructError
 import time
@@ -137,10 +138,14 @@ class Handler(socketserver.StreamRequestHandler):
             kind, body = self.receive()
             if kind == 3 and body == pack("<I", 1):
                 self.send(4)
-                self.connection.settimeout(600)
-                while self.rfile.read(1):
-                    pass
-                return
+                # This channel can remain quiet throughout a healthy session.
+                # Probe it independently of command traffic and exit on EOF.
+                while True:
+                    if not select.select([self.connection], [], [], 25)[0]:
+                        self.send(13)
+                        self.receive(14)
+                    elif self.receive()[0] == 13:
+                        self.send(14)
             if kind != 1 or len(body) < 22:
                 return
             self.send(2, pack("<I", 1) + bytes(16) + "ZV-E10\0".encode("utf-16le") + pack("<I", 0x10000))
