@@ -32,15 +32,9 @@ public interface Transport extends Closeable {
                     data[offset+length-2] == -1 && data[offset+length-1] == -39)
                 return Arrays.copyOfRange(data, offset, offset + length);
         }
-        for (int i = 0; i + 2 < data.length; i++) {
-            if (data[i] != -1 || data[i + 1] != -40 || data[i + 2] != -1) continue;
-            for (int j = i + 3; j < data.length; j++) {
-                if (data[j - 1] == -1 && data[j] == -39)
-                    return Arrays.copyOfRange(data, i, j + 1);
-            }
-            break;
-        }
-        return null;
+        int start = PreviewBuffer.jpegStart(data, 0, data.length);
+        int end = PreviewBuffer.jpegEnd(data, start, data.length);
+        return start+4 < end ? Arrays.copyOfRange(data, start, end) : null;
     }
 }
 
@@ -77,6 +71,17 @@ final class PreviewBuffer {
         };
     }
 
+    static int jpegStart(byte[] data, int start, int end) {
+        while (start + 4 < end && (data[start] != -1 || data[start+1] != -40 || data[start+2] != -1)) start++;
+        return start;
+    }
+
+    static int jpegEnd(byte[] data, int start, int end) {
+        // EXIF thumbnails can contain an earlier EOI. Only scan the bytes actually received.
+        while (start + 4 < end && (data[end-2] != -1 || data[end-1] != -39)) end--;
+        return end;
+    }
+
     InputStream jpeg(byte[] data, int size) {
         int start = 0, end = size;
         if (size >= 13) {
@@ -89,8 +94,8 @@ final class PreviewBuffer {
                     end = start + length;
             }
         }
-        while (start + 4 < end && (data[start] != -1 || data[start+1] != -40 || data[start+2] != -1)) start++;
-        while (start + 4 < end && (data[end-2] != -1 || data[end-1] != -39)) end--;
+        start = jpegStart(data, start, end);
+        end = jpegEnd(data, start, end);
         if (start + 4 < end) return open(data, start, end - start);
         recycle(data);
         return null;

@@ -9,12 +9,14 @@ final class UsbReplay extends UsbPtp {
     private final ByteBuffer packet;
     private int read;
 
-    UsbReplay(byte[] image) {
-        int end = 12 + 128 + image.length + 256;
+    UsbReplay(byte[] image, boolean bare) {
+        int end = 12 + image.length + (bare ? 0 : 128 + 256);
         packet = ByteBuffer.allocate(end + 12).order(ByteOrder.LITTLE_ENDIAN);
-        packet.putInt(end).putInt(0x10090002).putInt(0).putInt(128).putInt(image.length)
-                .putInt(128+image.length).putInt(256);
-        packet.position(140);
+        packet.putInt(end).putInt(0x10090002).putInt(0);
+        if (!bare) {
+            packet.putInt(128).putInt(image.length).putInt(128+image.length).putInt(256);
+            packet.position(140);
+        }
         packet.put(image);
         packet.position(end);
         packet.putInt(12).putInt(0x20010003).putInt(0);

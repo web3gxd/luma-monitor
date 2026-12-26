@@ -80,9 +80,9 @@ def build(work, usb, recovery):
             if (replay == null) {
                 byte[] sample = device.frame();
                 if (sample == null) return null;
-                replay = new UsbReplay(sample);
+                replay = new UsbReplay(sample, BARE);
             }
-            T jpeg = capture.read(replay);""")
+            T jpeg = capture.read(replay);""".replace("BARE", str(usb == "jpeg").lower()))
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
     subprocess.run([wrapper, "--max-workers=2", "-p", work / "android", "assembleRelease"], cwd=ROOT, check=True)
     return work / "android/build/outputs/apk/release/android-release.apk"
@@ -338,7 +338,8 @@ class Pixel:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="Explicit ADB target. Leave the test phone on its launcher.")
-    parser.add_argument("--usb-replay", action="store_true", help="Replay PTP containers through UsbPtp")
+    parser.add_argument("--usb-replay", nargs="?", const="sony", choices=("sony", "jpeg"),
+                        help="Replay USB packets with the Sony envelope (default) or bare JPEG")
     parser.add_argument("--compare", action="store_true", help="Measure the old route too, then repeat in reverse order")
     parser.add_argument("--profiles", nargs="+", choices=("light", "medium", "high"), default=["medium"])
     parser.add_argument("--recovery", choices=("foreground", "background"),
@@ -361,7 +362,7 @@ if __name__ == "__main__":
         if args.compare:
             runs = [(profile, route) for profile in args.profiles for route in (True, False)]
             runs += runs[::-1]
-        print("Simulated USB packets" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
+        print(f"Simulated USB packets ({args.usb_replay})" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
         for profile, direct in runs:
             phone.sample(profile, direct, args.seconds, work)
         phone.check_damaged_frame()

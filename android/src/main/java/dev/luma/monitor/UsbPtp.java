@@ -14,7 +14,7 @@ abstract class UsbPtp implements Transport, PreviewSource {
     private final ByteBuffer header = ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer preview = packet(4, 1, 0x1009, 0).putInt(0xFFFFC002);
     private final PreviewBuffer pool = new PreviewBuffer();
-    private int previewLength;
+    private int previewOffset, previewLength;
     private int next;
 
     UsbPtp() {
@@ -56,29 +56,28 @@ abstract class UsbPtp implements Transport, PreviewSource {
             if (image[0] == -1 && image[1] == -40 && image[2] == -1
                     && image[length - 2] == -1 && image[length - 1] == -39) {
                 read(null, 0, size - start - length);
+                previewOffset = 0;
                 previewLength = length;
                 return image;
             }
-            if (image.length != size - start) {
-                image = Arrays.copyOf(image, size - start);
-            }
-            read(image, length, image.length);
+            size -= start;
+            if (image.length < size) image = Arrays.copyOf(image, size);
+            read(image, length, size);
         } else {
-            image = Arrays.copyOf(header.array(), size);
+            image = streamed ? pool.borrow(size) : new byte[size];
+            System.arraycopy(header.array(), 0, image, 0, prefix);
             read(image, prefix, size);
         }
         // Older layouts and bare JPEGs have no usable length word.
-        for (int i = 0; i + 2 < image.length; i++) {
-            if (image[i] != -1 || image[i + 1] != -40 || image[i + 2] != -1) continue;
-            for (int j = i + 3; j < image.length; j++) {
-                if (image[j - 1] == -1 && image[j] == -39) {
-                    previewLength = j + 1 - i;
-                    return i == 0 && j == image.length - 1 ? image : Arrays.copyOfRange(image, i, j + 1);
-                }
-            }
-            break;
+        int from = PreviewBuffer.jpegStart(image, 0, size);
+        int end = PreviewBuffer.jpegEnd(image, from, size);
+        if (from + 4 >= end) {
+            if (streamed) pool.recycle(image);
+            return EMPTY;
         }
-        return EMPTY;
+        previewOffset = from;
+        previewLength = end - from;
+        return streamed || from == 0 && end == image.length ? image : Arrays.copyOfRange(image, from, end);
     }
 
     private static ByteBuffer packet(int length, int type, int op, int id) {
@@ -92,7 +91,7 @@ abstract class UsbPtp implements Transport, PreviewSource {
 
     @Override public final synchronized InputStream frameStream() throws IOException {
         byte[] image = fetch(true);
-        return image == null ? null : pool.open(image, 0, previewLength);
+        return image == null ? null : pool.open(image, previewOffset, previewLength);
     }
 
     private byte[] fetch(boolean streamed) throws IOException {

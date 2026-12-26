@@ -31,7 +31,40 @@ public final class UsbPtpTest extends UsbPtp {
         if (!Arrays.equals(actual, expected)) throw new AssertionError(Arrays.toString(actual));
     }
 
+    private static void embeddedThumbnail() throws IOException {
+        UsbPtpTest usb = new UsbPtpTest();
+        // A bare frame with JPEG markers inside an APP1 payload, then a smaller
+        // padded frame in the same pool. Never stop at the thumbnail's EOI.
+        byte[] full = words(0xE1FFD8FF,0x78451000,0x00006669,0x01FFD8FF,0xD9FF0302,0x02FFDAFF,0xD9FF0504);
+        byte[] small = words(0x01FFD8FF,0xD9FF0302);
+        for (int id=0; id<4; id++) {
+            byte[] data = id<2 ? full : small;
+            int extra = id>=2 ? 8 : 0;
+            usb.replies.add(words(12+data.length+extra, 0x10090002, id));
+            usb.replies.add(Arrays.copyOf(data, data.length+extra));
+            usb.replies.add(words(12, 0x20010003, id));
+            if (id==0 || id==3) match(usb.frame(), data);
+            else try (var stream = usb.frameStream()) { match(stream.readAllBytes(),data); }
+        }
+        // Padding on both sides, a short payload and a return to the Sony header.
+        byte[] padded = ByteBuffer.allocate(4+full.length+3).position(4).put(full).array();
+        usb.replies.add(words(12+padded.length, 0x10090002, 4));
+        usb.replies.add(padded);
+        usb.replies.add(words(12, 0x20010003, 4, 16, 0x10090002, 5, 0x01FFD8FF, 12, 0x20010003, 5,
+                             28, 0x10090002, 6, 8, 8, 0x01FFD8FF, 0xD9FF0302, 12, 0x20010003, 6));
+        try (var stream = usb.frameStream()) { match(stream.readAllBytes(),full); }
+        if (usb.frameStream() != null) throw new AssertionError("Reused trailing bytes");
+        try (var stream = usb.frameStream()) { match(stream.readAllBytes(),small); }
+        Transport generic = new Transport() {
+            @Override public byte[] call(int op, byte[] out, int... args) {return padded;}
+            @Override public void close() {}
+        };
+        match(generic.frame(),full);
+        try (var stream = new PreviewBuffer().jpeg(padded, padded.length)) { match(stream.readAllBytes(),full); }
+    }
+
     public static void main(String[] args) throws IOException {
+        embeddedThumbnail();
         UsbPtpTest usb = new UsbPtpTest();
         usb.replies.add(words(12, 0x20010003, 0));
         usb.call(0x1002, null, 1);
