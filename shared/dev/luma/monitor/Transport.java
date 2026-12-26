@@ -45,10 +45,11 @@ public interface Transport extends Closeable {
 }
 
 interface PreviewSource {
+    /** A complete in-memory JPEG. available() is its exact size until the first read. */
     InputStream frameStream() throws IOException;
 }
 
-/** WebView owns each response until close. Only one idle array is retained per camera. */
+/** Each response owns its buffer until close. Only one idle array is retained per camera. */
 final class PreviewBuffer {
     private static final byte[] CLOSED = new byte[0];
     private byte[] idle;

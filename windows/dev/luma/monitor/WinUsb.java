@@ -1,6 +1,7 @@
 package dev.luma.monitor;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -8,12 +9,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /** PC Remote over Microsoft's PTP driver. All calls, including close, belong to one COM thread. */
-public final class WinUsb implements Transport, Monitor.PhotoReader {
+public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoReader {
     private static final int REQUEST_HEADER = 38;
     private static final int RESPONSE_HEADER = 30;
     private final Thread owner = Thread.currentThread();
     private final ByteBuffer request = ByteBuffer.allocateDirect(REQUEST_HEADER + 4096);
     private final ByteBuffer response = ByteBuffer.allocateDirect(RESPONSE_HEADER + 4 * 1024 * 1024);
+    private final PreviewBuffer pool = new PreviewBuffer();
     private ByteBuffer photoResponse;
     private long device;
 
@@ -55,13 +57,29 @@ public final class WinUsb implements Transport, Monitor.PhotoReader {
         return buffer.position();
     }
 
-    static byte[] decode(ByteBuffer buffer, int size) throws IOException {
+    private static int payloadSize(ByteBuffer buffer, int size) throws IOException {
         if (size < RESPONSE_HEADER || size > buffer.capacity()) throw new IOException("Неполный ответ WIA");
         int code = buffer.order(ByteOrder.LITTLE_ENDIAN).getShort(0) & 0xffff;
         if (code != 0x2001) throw new PtpError(code);
-        byte[] data = new byte[size - RESPONSE_HEADER];
+        return size - RESPONSE_HEADER;
+    }
+
+    static byte[] decode(ByteBuffer buffer, int size) throws IOException {
+        byte[] data = new byte[payloadSize(buffer, size)];
         buffer.get(RESPONSE_HEADER, data);
         return data;
+    }
+
+    static InputStream decodePreview(ByteBuffer buffer, int size, PreviewBuffer pool) throws IOException {
+        int length = payloadSize(buffer, size);
+        byte[] bytes = pool.borrow(length);
+        buffer.get(RESPONSE_HEADER, bytes, 0, length);
+        return pool.jpeg(bytes, length);
+    }
+
+    @Override public InputStream frameStream() throws IOException {
+        int received = exchange(response, 0x1009, null, 0xffffc002);
+        return decodePreview(response, received, pool);
     }
 
     @Override public byte[] call(int op, byte[] out, int... params) throws IOException {
@@ -84,10 +102,14 @@ public final class WinUsb implements Transport, Monitor.PhotoReader {
     }
 
     private byte[] transfer(ByteBuffer target, int op, byte[] out, int... params) throws IOException {
+        return decode(target, exchange(target, op, out, params));
+    }
+
+    private int exchange(ByteBuffer target, int op, byte[] out, int... params) throws IOException {
         checkThread();
         if (device == 0) throw new IOException("Камера отключена");
         int size = encode(request, op, out, params);
-        return decode(target, escape(device, request, size, target));
+        return escape(device, request, size, target);
     }
 
     @Override public void close() throws IOException {

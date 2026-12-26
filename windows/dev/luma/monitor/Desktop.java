@@ -85,8 +85,15 @@ public final class Desktop {
                     }
                     mime="application/json";
                 } else if (path.equals("/frame")) {
-                    body = monitor.frame();
-                    mime = "image/jpeg";
+                    headers.set("Content-Type","image/jpeg");
+                    try (InputStream jpeg = monitor.frameStream()) {
+                        if (jpeg == null) exchange.sendResponseHeaders(204,-1);
+                        else {
+                            exchange.sendResponseHeaders(200, jpeg.available());
+                            jpeg.transferTo(exchange.getResponseBody());
+                        }
+                    }
+                    return;
                 } else {
                     String query = exchange.getRequestURI().getRawQuery();
                     if (query == null || !query.startsWith("cmd=") || query.length() > 512) {
@@ -119,11 +126,8 @@ public final class Desktop {
                 };
             }
             headers.set("Content-Type", mime);
-            if (body == null) exchange.sendResponseHeaders(204, -1);
-            else {
-                exchange.sendResponseHeaders(200, body.length);
-                exchange.getResponseBody().write(body);
-            }
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
         }
     }
 
