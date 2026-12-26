@@ -38,13 +38,26 @@ document.querySelectorAll('[data-icon]').forEach(el=>icon(el,el.dataset.icon));
 const pressed=(id,on)=>$(id).setAttribute('aria-pressed',String(!!on));
 const toggle=id=>$(id).getAttribute('aria-pressed')!=='true';
 const android=!!window.Android, dialog=$('dialog'), video=$('video');
-const mobile=android || (!location.hash && !sessionStorage.ticket && matchMedia('(pointer:coarse) and (max-width:1180px)').matches);
+let ticket=location.hash.substring(1);
+try {
+    if(ticket)sessionStorage.ticket=ticket;
+    else ticket=sessionStorage.ticket||'';
+}catch{}
+if(location.hash)history.replaceState(null,'',location.pathname);
+const mobile=android || (!ticket && matchMedia('(pointer:coarse) and (max-width:1180px)').matches);
 document.body.classList.toggle('mobile',mobile);
 $('layoutChoice').hidden=!mobile;
-const ticket=location.hash.substring(1)||sessionStorage.ticket||'';
-if (ticket) {
-    sessionStorage.ticket=ticket;
-    history.replaceState(null,'',location.pathname);
+// A disabled or full preferences store must not interrupt the live signal.
+const temporaryPrefs=new Map();
+function preference(key) {
+    if(temporaryPrefs.has(key))return temporaryPrefs.get(key);
+    try {return localStorage.getItem(key);}catch{return null;}
+}
+function setPreference(key,value) {
+    try {
+        localStorage.setItem(key,value);
+        temporaryPrefs.delete(key);
+    }catch{temporaryPrefs.set(key,value);}
 }
 const headers={'X-Luma':ticket};
 let studio=null;
@@ -190,7 +203,8 @@ action('measure',()=>{
 });
 const controls=[...document.querySelectorAll('#settings input, #settings select, #plot, #plot2')];
 const check={log:'useLog',limits:'useLimits',zebra:'useZebra',peak:'usePeak',false:'useFalse',grid:'useGrid',lut:'useLut'};
-function refreshOptions() {
+function refreshOptions(commit=true) {
+    const awake=opt.awake;
     controls.forEach(el=>opt[el.id]=el.type==='checkbox'?el.checked:el.value);
     for(const [name,id] of Object.entries(check)) {
         opt[name]=opt[id]; pressed(name,opt[name]);
@@ -206,18 +220,17 @@ function refreshOptions() {
     $('budget').textContent='До '+budget.fps+' кадров/с · графики '+1000/budget.meter+' Гц. Пикинг на каждом кадре. При скрытии графиков расчёт выключен.';
     $('safeValue').textContent=opt.safeSize+'%';
     if(!sampleRun && !$('metrics').textContent)$('metrics').textContent='Замер на живом видео. Время отправки кадра не включает ожидание GPU.';
-    if(android)Android.awake(opt.awake);
+    if(android&&awake!==opt.awake)Android.awake(opt.awake);
     if(mobile) {
         document.body.dataset.layout=opt.arrangement;
         $('layout').dataset.label=($('arrangement').selectedIndex+1)+'/3';
     }
     $('telemetry').hidden=!online||!opt.osd;
-    const saved={...opt,useLut:false,overlay:false,resolveProfile:true};
-    localStorage.setItem('look-v1',JSON.stringify(saved));
+    if(commit)setPreference('look-v1',JSON.stringify({...opt,useLut:false,overlay:false,resolveProfile:true}));
     $('legend').hidden=!opt.false;
     $('badge').hidden=!opt.osd && source!=='demo' && !frozen;
     $('levels').textContent={wave:'Y · %',parade:'RGB',vector:'Cb/Cr'}[$('plot2').value];
-    repaint(true);
+    repaint(commit);
 }
 function viewZoom() {
     if(locked||studio)return 1;
@@ -513,7 +526,7 @@ new ResizeObserver(()=>repaint(true)).observe(stage);
 function toggleSide(hide) {
     meterVersion++;
     document.body.classList.toggle('hideSide',hide);
-    localStorage.setItem('hideScopes',String(hide));
+    setPreference('hideScopes',String(hide));
     pressed('side',!hide);
     repaint(true);
 }
@@ -679,9 +692,13 @@ for(const input of controls) input.oninput=()=>{
     if(input.id==='performance')endMeasurement();
     if(input.type==='range'){
         cancelAnimationFrame(input.refresh);
-        input.refresh=requestAnimationFrame(refreshOptions);
+        input.refresh=requestAnimationFrame(()=>refreshOptions(false));
         return;
     }
+    refreshOptions();
+};
+for(const input of controls)if(input.type==='range')input.onchange=()=>{
+    cancelAnimationFrame(input.refresh);
     refreshOptions();
 };
 action('reset',()=>{
@@ -790,7 +807,7 @@ document.querySelectorAll('[data-cmd]').forEach(btn=>btn.onclick=async()=>{
 action('camera',()=>{cameraParameters(status);modal('controls','Управление Sony');});
 function cameraList() {
     try {
-        return JSON.parse(localStorage.getItem('savedSony')||'[]').filter(x=>
+        return JSON.parse(preference('savedSony')||'[]').filter(x=>
             x.mode==='usb'||x.mode==='wifi'&&typeof x.ip==='string'&&/^[.0-9]{0,15}$/.test(x.ip));
     }catch{return [];}
 }
@@ -806,7 +823,7 @@ function savedCameras() {
         b.textContent='ZV-E10 · '+(mode==='usb'?'USB':'Wi-Fi · '+(ip||'автопоиск'));
         icon(b,mode);b.onclick=()=>{$('ip').value=ip;connect(mode).catch(e=>notify(e.message));};
         remove.title='Забыть подключение';icon(remove,'close');
-        remove.onclick=()=>{list.splice(index,1);localStorage.setItem('savedSony',JSON.stringify(list));savedCameras();};
+        remove.onclick=()=>{list.splice(index,1);setPreference('savedSony',JSON.stringify(list));savedCameras();};
         row.append(b,remove);$('savedCameras').append(row);
     });
 }
@@ -981,7 +998,7 @@ async function connect(mode) {
         const data=await request(mode==='usb'?'usb':'wifi:'+ip);
         if(!data.online)throw Error('Камера не ответила');
         const saved=cameraList().filter(x=>x.mode!==mode||x.ip!==ip);
-        try {localStorage.setItem('savedSony',JSON.stringify([{mode,ip},...saved].slice(0,5)));} catch {}
+        setPreference('savedSony',JSON.stringify([{mode,ip},...saved].slice(0,5)));
         connected(true);displayStatus(data);$('connectState').textContent='';
         dialog.close();original.width=1;$('screen').width=1;$('guides').width=1;
         frameTime=performance.now();
@@ -1233,7 +1250,7 @@ document.addEventListener('keydown',e=>{
     if(id){e.preventDefault();$(id).click();}
 });
 try {
-    const saved=JSON.parse(localStorage.getItem('look-v1')||'{}');
+    const saved=JSON.parse(preference('look-v1')||'{}');
     if(!saved.resolveProfile && saved.curve==='soft')saved.curve='resolve';
     for(const input of controls) {
         if(!(input.id in saved))continue;
@@ -1241,6 +1258,6 @@ try {
         else if(input.tagName!=='SELECT'||[...input.options].some(o=>o.value===saved[input.id]))input.value=saved[input.id];
     }
 } catch {}
-toggleSide(localStorage.getItem('hideScopes')==='true');
+toggleSide(preference('hideScopes')==='true');
 refreshOptions();
 demo().catch(e=>hint(e.message));

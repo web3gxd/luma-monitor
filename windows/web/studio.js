@@ -82,8 +82,8 @@ const edits=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
 let prefs={charts:true,clip:false};
-try {Object.assign(prefs,JSON.parse(localStorage.getItem(key)||'{}'));}catch{}
-const remember=()=>localStorage.setItem(key,JSON.stringify(prefs));
+try {Object.assign(prefs,JSON.parse(preference(key)||'{}'));}catch{}
+const remember=()=>setPreference(key,JSON.stringify(prefs));
 const showError=text=>{
     clearTimeout(errorTimer);
     $('pNotice').textContent=text;$('pNotice').hidden=!text;
