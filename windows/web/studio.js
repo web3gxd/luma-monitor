@@ -184,7 +184,7 @@ function renderRoll(){
     const active=current(),m=active&&mark(active);
     for(const [id,p] of [['pPick',1],['pReset',0],['pReject',-1]]){
         pressed(id,review&&m?.pick===p);
-        $(id).disabled=!review||!active||active.rating<0;
+        $(id).disabled=!review||!active?.raw||active.rating<0||saving;
     }
     [...$('pStars').children].forEach((b,i)=>{
         b.classList.toggle('on',review&&m?.rating>i);
@@ -202,6 +202,7 @@ function move(step){
 function edit(changes){
     const shot=current();
     if(!review||!shot||saving)return;
+    if(!shot.raw)return showError('Для записи XMP нужна пара ARW + JPEG');
     if(shot.rating<0)return showError('У снимка уже есть сторонний XMP');
     stopTimer();
     const m=mark(shot);
@@ -221,6 +222,8 @@ action('pApply',async()=>{
     if(saving||!edits.size)return;
     saving=true;renderRoll();let count=0,err='';
     try{
+        if(fetching)await fetching.catch(()=>{});
+        if(!edits.size)return;
         for(const [id,m] of edits){
             try{
                 const r=await command('rate:'+id+':'+m.rating+':'+m.pick);
@@ -230,7 +233,8 @@ action('pApply',async()=>{
                 edits.delete(id);count++;
             }catch(e){err=e.message;}
         }
-        if(err)showError('Записано '+count+' · '+err);else notify('XMP сохранены · '+count);
+        if(err)showError('Записано '+count+' · '+err);
+        else {showError('');notify('XMP сохранены · '+count);}
     }finally{saving=false;renderRoll();}
 });
 function stopTimer(){clearTimeout(holdTimer);$('pCaption').getAnimations({subtree:true}).forEach(a=>a.cancel());}
@@ -393,6 +397,18 @@ async function sync(choose=false){
         const changed=folder!==data.folder;
         const ids=new Set(items.map(i=>i.id));
         if(choose&&data.folder&&data.folder===folder)ids.clear();
+        if(!changed&&edits.size){
+            const previous=new Map(items.map(item=>[item.id,item]));
+            const incoming=new Map(data.items.map(item=>[item.id,item]));
+            let conflicts=0;
+            for(const id of edits.keys()){
+                const shot=incoming.get(id),old=previous.get(id);
+                if(!shot?.raw||old?.rating!==shot.rating||old.pick!==shot.pick){
+                    edits.delete(id);conflicts++;
+                }
+            }
+            if(conflicts)showError('Файлы изменились вне LUMA. Проверь отбор заново · '+conflicts);
+        }
         items=data.items;
         if(changed){
             folder=data.folder;

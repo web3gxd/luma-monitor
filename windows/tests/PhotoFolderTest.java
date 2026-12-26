@@ -76,8 +76,68 @@ public final class PhotoFolderTest {
         assert camera.fileCount == 1;
     }
 
+    private static void changedPhoto(String test, Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera)
+            throws Exception {
+        enqueue(camera, "DSC00001.ARW", RAW);
+        enqueue(camera, "DSC00001.JPG", JPEG);
+        String list = folder.command("pull:0", app);
+        assert list.contains("\"id\":1") && list.contains("\"raw\":true");
+        Path raw = root.resolve("DSC00001.ARW"), jpg = root.resolve("DSC00001.JPG"), xmp = root.resolve("DSC00001.xmp");
+        switch (test) {
+            case "delete" -> Files.delete(raw);
+            case "raw" -> Files.write(raw, Arrays.copyOf(RAW, RAW.length+1));
+            case "jpg" -> Files.write(jpg, Arrays.copyOf(JPEG, JPEG.length+1));
+            case "sidecar" -> Files.writeString(xmp, "Metadata from another editor");
+            default -> throw new AssertionError(test);
+        }
+        expectFailure(folder, "rate:1:5:1", app);
+        if (test.equals("sidecar")) {
+            assert Files.readString(xmp).equals("Metadata from another editor");
+            long end = System.nanoTime()+2_000_000_000L;
+            while (System.nanoTime()<end && !folder.command("list:0",app).contains("\"rating\":-1")) Thread.sleep(20);
+            assert folder.command("list:0",app).contains("\"rating\":-1");
+        } else {
+            assert !Files.exists(xmp);
+        }
+    }
+
+    private static void replacedFirst(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        enqueue(camera, "S.ARW", RAW);
+        folder.command("pull:0", app);
+        Files.write(root.resolve("S.ARW"), Arrays.copyOf(RAW, RAW.length+1));
+        enqueue(camera, "S.JPG", JPEG);
+        assert folder.command("pull:0", app).contains("\"raw\":false");
+        assert Files.exists(root.resolve("S_1.JPG"));
+    }
+
+    private static void reopen(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        enqueue(camera, "P.JPG", JPEG);
+        enqueue(camera, "P.ARW", RAW);
+        assert folder.command("pull:0", app).contains("\"raw\":false");
+        expectFailure(folder, "rate:1:5:1", app);
+        assert folder.command("pull:0", app).contains("\"raw\":true");
+        folder.command("rate:1:4:-1", app);
+        folder.close();
+        folder.open(root);
+        assert folder.command("list:0", app).contains("\"rating\":4,\"pick\":-1");
+        Path xmp = root.resolve("P.xmp");
+        String external = Files.readString(xmp).replace("Rating=\"4\"", "Rating=\"3\"");
+        Files.writeString(xmp, external);
+        expectFailure(folder, "rate:2:5:1", app);
+        assert Files.readString(xmp).equals(external);
+    }
+
+    private static void unnamed(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        enqueue(camera, "", RAW);
+        enqueue(camera, "", JPEG);
+        String result = folder.command("pull:0", app);
+        assert result.contains("\"raw\":false");
+        assert Files.exists(root.resolve("SONY.ARW")) && Files.exists(root.resolve("SONY_1.JPG"));
+    }
+
     public static void main(String[] args) throws Exception {
-        for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported"}) {
+        for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -88,6 +148,10 @@ public final class PhotoFolderTest {
                     case "write" -> writeFailure(root, folder, app, camera);
                     case "reconnect" -> reconnect(root, folder, app, camera);
                     case "unsupported" -> unsupported(root, folder, app, camera);
+                    case "replacedFirst" -> replacedFirst(root, folder, app, camera);
+                    case "reopen" -> reopen(root, folder, app, camera);
+                    case "unnamed" -> unnamed(root, folder, app, camera);
+                    case "delete", "raw", "jpg", "sidecar" -> changedPhoto(test, root, folder, app, camera);
                     default -> throw new AssertionError(test);
                 }
                 System.out.println("PASS folder " + test);

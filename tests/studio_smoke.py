@@ -9,6 +9,7 @@ from web_smoke import WEB
 def check(page):
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
+    saved = []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
@@ -21,6 +22,11 @@ def check(page):
                 return route.fulfill(json=dict(folder="Test", revision=1, items=shots))
             if cmd == "end":
                 return route.fulfill(json={"error": "Pending write", "pending": True})
+            if cmd.startswith("rate:"):
+                saved.append(cmd)
+                if len(saved) == 2:
+                    return route.fulfill(json={"error": "Disk full"})
+                return route.fulfill(json={"ok": True})
             return route.fulfill(json={})
         if url.path == "/api":
             return route.fulfill(json={})
@@ -36,6 +42,26 @@ def check(page):
     page.click("#photoMode")
     caption = page.locator("#pCaption")
     expect(caption).to_contain_text("DSC00004.JPG")
+    page.keyboard.press("p")
+    page.keyboard.press("5")
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00003.JPG")
+    page.keyboard.press("x")
+    page.keyboard.press("2")
+    page.keyboard.press("Control+s")
+    expect(page.locator("#pNotice")).to_contain_text("Disk full")
+    expect(page.locator("#pApply")).to_have_text("Записать XMP · 1")
+    page.keyboard.press("Control+s")
+    expect(page.locator("#pApply")).to_have_text("XMP")
+    assert saved == ["rate:4:5:1", "rate:3:2:-1", "rate:3:2:-1"], saved
+    expect(page.locator("#pNotice")).to_be_hidden()
+    print("PASS retry just the unsaved ratings and flags")
+    page.locator(".roll button").first.click()
+    expect(caption).to_contain_text("DSC00001.JPG")
+    expect(page.locator("#pPick")).to_be_disabled()
+    page.keyboard.press("5")
+    expect(page.locator("#pApply")).to_be_disabled()
+    print("PASS JPEG-only review cannot accumulate unsavable edits")
     page.click("#pBack")
     expect(page.locator("#pNotice")).to_have_text("Pending write")
     expect(page.locator("#studio")).to_be_visible()

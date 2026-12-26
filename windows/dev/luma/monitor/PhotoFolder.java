@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.*;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.FileImageInputStream;
@@ -18,9 +19,21 @@ final class PhotoFolder implements AutoCloseable {
     private Path root;
     private WatchService watch;
     private long revision, serial;
-    private record Shot(long id, String name, Path jpg, boolean raw, long time, long size) {}
+    private record Asset(Path path, long size, FileTime modified, FileTime created, Object fileKey) {
+        static Asset read(Path path) throws IOException {
+            try {
+                var a = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                return a.isRegularFile() ? new Asset(path,a.size(),a.lastModifiedTime(),a.creationTime(),a.fileKey()) : null;
+            } catch (NoSuchFileException e) {
+                return null;
+            }
+        }
+        boolean unchanged() throws IOException { return equals(read(path)); }
+        String name() { return path.getFileName().toString(); }
+    }
+    private record Shot(long id, Asset jpg, Asset raw) {}
     private final Map<Long,Shot> shots = new HashMap<>();
-    private final Map<String,String> pairs = new HashMap<>();
+    private final Map<String,Asset> pairs = new HashMap<>();
     private long connection;
     private final Set<Path> published = new HashSet<>();
     private final Map<Long,byte[]> cache = new LinkedHashMap<>();
@@ -74,32 +87,30 @@ final class PhotoFolder implements AutoCloseable {
 
     private void scan() throws IOException {
         Map<String,Shot> previous = new HashMap<>();
-        for (Shot shot : shots.values()) previous.put(stem(shot.name),shot);
-        Map<String,Path> jpgs = new HashMap<>();
-        Set<String> raws = new HashSet<>();
+        for (Shot shot : shots.values()) previous.put(stem(shot.jpg.name()),shot);
+        Map<String,Asset> jpgs = new HashMap<>(), raws = new HashMap<>();
         try (DirectoryStream<Path> files = Files.newDirectoryStream(root)) {
             for (Path file : files) {
                 String name = file.getFileName().toString().toUpperCase(Locale.ROOT);
-                if (name.endsWith(".ARW") && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
-                    raws.add(stem(name));
-                if (name.endsWith(".JPEG") || name.endsWith(".JPG")) jpgs.put(stem(name),file);
+                boolean raw = name.endsWith(".ARW");
+                if (!raw && !name.endsWith(".JPEG") && !name.endsWith(".JPG")) continue;
+                Asset asset = Asset.read(file);
+                if (asset == null || asset.size < 4) continue;
+                if (raw) raws.put(stem(name), asset);
+                else if (asset.size <= 128L*1024*1024) jpgs.put(stem(name), asset);
             }
         }
         Map<Long,Shot> next = new HashMap<>();
         for (var entry : jpgs.entrySet()) {
-            Path file = entry.getValue();
-            BasicFileAttributes a;
-            try { a = Files.readAttributes(file,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS); }
-            catch (NoSuchFileException e) { continue; }
-            if (!a.isRegularFile() || a.size()<4 || a.size()>128L*1024*1024) continue;
             String key = entry.getKey();
+            Asset jpg = entry.getValue(), raw = raws.get(key);
             Shot old = previous.get(key);
-            long time = a.lastModifiedTime().toMillis();
-            long id = old != null && old.jpg.equals(file) && old.size==a.size() && old.time==time ? old.id : ++serial;
-            next.put(id,new Shot(id,file.getFileName().toString(),file,raws.contains(key),time,a.size()));
+            boolean same = old != null && old.jpg.equals(jpg) && (old.raw == null || old.raw.equals(raw));
+            long id = same ? old.id : ++serial;
+            next.put(id,new Shot(id,jpg,raw));
         }
         int singles = raws.size();
-        for (Shot shot : next.values()) if (shot.raw) singles--;
+        for (Shot shot : next.values()) if (shot.raw != null) singles--;
         if (!shots.equals(next) || rawOnly!=singles) {
             ratings.keySet().retainAll(next.keySet());
             for (Shot shot : next.values()) ratings.computeIfAbsent(shot.id, ignored -> readRating(shot));
@@ -113,7 +124,8 @@ final class PhotoFolder implements AutoCloseable {
     private int rawOnly;
 
     private static Path sidecar(Shot s) {
-        return s.jpg.resolveSibling(s.name.substring(0,s.name.lastIndexOf('.'))+".xmp");
+        String name = s.jpg.name();
+        return s.jpg.path.resolveSibling(name.substring(0,name.lastIndexOf('.'))+".xmp");
     }
 
     private static String xmp(Rating rating) {
@@ -143,15 +155,18 @@ final class PhotoFolder implements AutoCloseable {
     private String rate(String cmd) throws IOException {
         String[] parts=cmd.split(":");
         Shot s=shots.get(Long.parseLong(parts[1]));
-        if (s==null || !s.raw || !Files.isRegularFile(s.jpg,LinkOption.NOFOLLOW_LINKS))
-            throw new IOException("Оценка XMP требует пары ARW + JPEG");
+        if (s==null || s.raw==null || !s.jpg.unchanged() || !s.raw.unchanged())
+            throw new IOException("Пара ARW + JPEG изменилась. Проверь кадр заново");
         Rating stars=new Rating(Integer.parseInt(parts[2]),Integer.parseInt(parts[3]));
         Path target=sidecar(s);
         Path temp=Files.createTempFile(root,".luma-",".part");
         try {
             Files.writeString(temp,xmp(stars));
-            if (Files.exists(target,LinkOption.NOFOLLOW_LINKS)) {
-                if (readRating(s).stars<0) throw new IOException("Существующий XMP сохранён без изменений");
+            boolean exists = Files.exists(target,LinkOption.NOFOLLOW_LINKS);
+            Rating disk = readRating(s);
+            if (disk.stars<0 || !disk.equals(ratings.get(s.id)))
+                throw new IOException("XMP изменился в другой программе. Файл сохранён без изменений");
+            if (exists) {
                 Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             } else Files.move(temp,target);
         } finally { Files.deleteIfExists(temp); }
@@ -179,8 +194,9 @@ final class PhotoFolder implements AutoCloseable {
         String key = named ? stem(name) : "SONY";
         if (key.matches("CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]")) key = "SONY_"+key;
         String ext = jpeg ? ".JPG" : ".ARW";
-        String base = named ? pairs.get(key) : null;
-        boolean second = base != null && Files.isRegularFile(root.resolve(base+(jpeg?".ARW":".JPG")),LinkOption.NOFOLLOW_LINKS)
+        Asset first = named ? pairs.get(key) : null;
+        String base = first != null ? stem(first.name()) : key;
+        boolean second = first != null && first.name().endsWith(jpeg?".ARW":".JPG") && first.unchanged()
                 && !Files.exists(root.resolve(base+ext),LinkOption.NOFOLLOW_LINKS)
                 && !Files.exists(root.resolve(base+".JPEG"),LinkOption.NOFOLLOW_LINKS)
                 && !Files.exists(root.resolve(base+".xmp"),LinkOption.NOFOLLOW_LINKS);
@@ -196,22 +212,23 @@ final class PhotoFolder implements AutoCloseable {
             Files.move(temp,dest);
             waiting = null;
         } finally { Files.deleteIfExists(temp); }
-        if (second) pairs.remove(key); else if (named) pairs.put(key,base);
+        Asset saved = Asset.read(dest);
+        if (saved==null) throw new IOException("Файл перемещён сразу после записи. Проверь папку");
+        if (second) pairs.remove(key); else if (named) pairs.put(key,saved);
         published.add(dest.getFileName());
         // Direct captures only change one pair, even in a folder with thousands of frames.
         if (jpeg) {
             long id=++serial;
-            boolean paired=Files.isRegularFile(root.resolve(base+".ARW"),LinkOption.NOFOLLOW_LINKS);
-            Shot shot=new Shot(id,dest.getFileName().toString(),dest,paired,Files.getLastModifiedTime(dest).toMillis(),b.length);
+            Shot shot=new Shot(id,saved,second ? first : null);
             shots.put(id,shot);
             ratings.put(id,readRating(shot));
-            if (paired && rawOnly>0) rawOnly--;
+            if (second && rawOnly>0) rawOnly--;
         } else {
             boolean matched=false;
             for (var entry : shots.entrySet()) {
                 Shot s=entry.getValue();
-                if (!s.raw && stem(s.name).equals(base)) {
-                    entry.setValue(new Shot(s.id,s.name,s.jpg,true,s.time,s.size));
+                if (second && s.raw==null && s.jpg.equals(first)) {
+                    entry.setValue(new Shot(s.id,s.jpg,saved));
                     matched=true;
                     break;
                 }
@@ -224,17 +241,33 @@ final class PhotoFolder implements AutoCloseable {
 
     private void updates() throws IOException {
         WatchKey key;
+        Set<String> sidecars = new HashSet<>();
+        boolean overflow = false;
         while ((key=watch.poll())!=null) {
-            for (WatchEvent<?> event : key.pollEvents())
-                if (event.kind()==OVERFLOW || (!published.contains(event.context()) &&
-                        event.context().toString().matches("(?i).*\\.(arw|jpe?g)$")))
-                    dirty = System.nanoTime();
+            for (WatchEvent<?> event : key.pollEvents()) {
+                if (event.kind()==OVERFLOW) {
+                    overflow = true;
+                    continue;
+                }
+                String name = event.context().toString().toUpperCase(Locale.ROOT);
+                if (name.endsWith(".XMP")) sidecars.add(stem(name));
+                else if (dirty==0 && (event.kind()==ENTRY_DELETE || !published.contains(event.context()))
+                        && (name.endsWith(".ARW") || name.endsWith(".JPEG") || name.endsWith(".JPG")))
+                    dirty=System.nanoTime();
+            }
             if (!key.reset()) throw new IOException("Папка недоступна. Выбери папку заново");
         }
         published.clear();
-        if (dirty!=0 && System.nanoTime()-dirty>150_000_000L) {
+        if (overflow || dirty!=0 && System.nanoTime()-dirty>150_000_000L) {
             scan();
             dirty=0;
+        }
+        if (overflow || !sidecars.isEmpty()) {
+            for (Shot shot : shots.values()) {
+                if (!overflow && !sidecars.contains(stem(shot.jpg.name()))) continue;
+                Rating disk = readRating(shot);
+                if (!disk.equals(ratings.put(shot.id, disk))) revision++;
+            }
         }
     }
 
@@ -262,12 +295,12 @@ final class PhotoFolder implements AutoCloseable {
         StringBuilder json = new StringBuilder("{\"folder\":").append(quote(root.toString()))
             .append(",\"revision\":").append(revision).append(",\"saved\":").append(quote(latest))
             .append(",\"rawOnly\":").append(rawOnly).append(",\"items\":[");
-        for (Shot shot : shots.values().stream().sorted(Comparator.comparingLong(Shot::time)
-                .thenComparing(Shot::name)).toList()) {
+        for (Shot shot : shots.values().stream().sorted(Comparator.comparing((Shot s)->s.jpg.modified)
+                .thenComparing(s->s.jpg.name())).toList()) {
             if (json.charAt(json.length()-1)!='[') json.append(',');
-            json.append("{\"id\":").append(shot.id).append(",\"name\":").append(quote(shot.name))
+            json.append("{\"id\":").append(shot.id).append(",\"name\":").append(quote(shot.jpg.name()))
                 .append(",\"rating\":").append(ratings.get(shot.id).stars).append(",\"pick\":")
-                .append(ratings.get(shot.id).pick).append(",\"raw\":").append(shot.raw).append('}');
+                .append(ratings.get(shot.id).pick).append(",\"raw\":").append(shot.raw!=null).append('}');
         }
         return json.append("]}").toString();
     }
@@ -279,20 +312,20 @@ final class PhotoFolder implements AutoCloseable {
         Shot shot;
         byte[] data;
         synchronized (this) { shot=shots.get(id); data=cache.get(id); }
-        if (shot==null || !Files.isRegularFile(shot.jpg,LinkOption.NOFOLLOW_LINKS)) {
+        if (shot==null || !shot.jpg.unchanged()) {
             ex.sendResponseHeaders(404,-1);
             return;
         }
         ex.getResponseHeaders().set("Content-Type","image/jpeg");
         if (!small) {
-            try (var in = Files.newInputStream(shot.jpg,LinkOption.NOFOLLOW_LINKS)) {
-                ex.sendResponseHeaders(200,shot.size);
+            try (var in = Files.newInputStream(shot.jpg.path,LinkOption.NOFOLLOW_LINKS)) {
+                ex.sendResponseHeaders(200,shot.jpg.size);
                 in.transferTo(ex.getResponseBody());
             }
             return;
         }
         if (data==null) {
-            try (var in = new FileImageInputStream(shot.jpg.toFile())) {
+            try (var in = new FileImageInputStream(shot.jpg.path.toFile())) {
                 var decoder = ImageIO.getImageReadersByFormatName("JPEG").next();
                 try {
                     decoder.setInput(in,true,true);
