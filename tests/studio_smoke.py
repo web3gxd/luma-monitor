@@ -61,10 +61,35 @@ def check(page):
     expect(page.locator("#pStats")).to_have_text("225%")
     print("PASS 1:1 of a smaller photo on a high-DPI screen")
     page.evaluate("""() => {
+        window.draws={samples:0,masks:0};
+        const read=CanvasRenderingContext2D.prototype.getImageData, sample=measure;
+        CanvasRenderingContext2D.prototype.getImageData=function(...args){
+            if(this.canvas.id==='pMask')draws.masks++;
+            return read.apply(this,args);
+        };
+        measure=(...args)=>{draws.samples++;return sample(...args);};
+    }""")
+    for key in ["b", "Tab", "Tab", "h", "h", "b", "b"]:
+        page.keyboard.press(key)
+    expect(page.locator("#pMask")).to_be_visible()
+    counts = page.evaluate("draws")
+    assert counts == {"masks": 1, "samples": 0}, counts
+    page.evaluate("""() => {
+        const input = document.getElementById('pLimits');
+        input.selectedIndex=(input.selectedIndex+1)%input.options.length;
+        input.dispatchEvent(new Event('change'));
+    }""")
+    assert page.evaluate("draws") == {"masks": 2, "samples": 0}
+    print("PASS no repeated analysis of a still when hiding and showing the overlays")
+    page.evaluate("""() => {
         const back = document.getElementById('pPrev');
         back.click();back.click();
     }""")
     expect(caption).to_contain_text("DSC00002.JPG")
+    updated = page.evaluate("draws")
+    assert updated["masks"] > 2 and updated["samples"] > 0, updated
+    page.keyboard.press("b")
+    print("PASS analysis invalidates on threshold change and new JPEG")
     with page.expect_response("**/photos?choose"):
         page.click("#pDir")
     page.wait_for_timeout(250)

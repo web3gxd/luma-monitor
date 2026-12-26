@@ -2,14 +2,11 @@ package dev.luma.monitor;
 
 import com.sun.net.httpserver.HttpExchange;
 import java.awt.EventQueue;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
-import javax.imageio.ImageIO;
-import javax.imageio.stream.FileImageInputStream;
 import javax.swing.JFileChooser;
 import javax.swing.JDialog;
 import static java.nio.file.StandardWatchEventKinds.*;
@@ -401,19 +398,12 @@ final class PhotoFolder implements AutoCloseable {
             return;
         }
         if (data==null) {
-            try (var in = new FileImageInputStream(shot.jpg.path.toFile())) {
-                var decoder = ImageIO.getImageReadersByFormatName("JPEG").next();
-                try {
-                    decoder.setInput(in,true,true);
-                    int step = Math.max(1,Math.max(decoder.getWidth(0),decoder.getHeight(0))/180);
-                    var settings = decoder.getDefaultReadParam();
-                    settings.setSourceSubsampling(step,step,0,0);
-                    var bytes = new ByteArrayOutputStream();
-                    ImageIO.write(decoder.read(0,settings),"jpeg",bytes);
-                    data=bytes.toByteArray();
-                } finally { decoder.dispose(); }
-            }
+            data = Thumbnail.read(shot.jpg.path);
             synchronized (this) {
+                if (!shots.containsKey(id)) {
+                    ex.sendResponseHeaders(404,-1);
+                    return;
+                }
                 if (cache.size()>=24) cache.remove(cache.keySet().iterator().next());
                 cache.put(id,data);
             }

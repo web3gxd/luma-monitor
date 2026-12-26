@@ -74,7 +74,7 @@ document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'),mask=$('pMask');
-let img=$('pImage'),opening=null;
+let img=$('pImage'),opening=null,maskLimit=null,scopeMode=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false, folderReady=false;
@@ -294,6 +294,8 @@ async function openShot(shot,automatic=false){
         const keep=review&&prefs.pKeep;
         next.id=img.id;next.alt='';
         img.replaceWith(next);img=next;
+        // The two fixed-size overlays are reusable until the still or their settings change.
+        maskLimit=scopeMode=null;
         if(objectUrl)URL.revokeObjectURL(objectUrl);
         objectUrl=url;url=null;review=true;selected=shot.id;
         $('pPhoto').hidden=false;
@@ -359,7 +361,7 @@ function meters(now,force){
 }
 function drawMask(){
     mask.hidden=!prefs.clip;
-    if(!prefs.clip||!review)return;
+    if(!prefs.clip||!review||maskLimit===prefs.pLimits)return;
     // One bounded raster per still. Only opacity changes during the blink.
     const ratio=Math.min(1,1920/Math.max(img.naturalWidth,img.naturalHeight));
     mask.width=Math.max(1,Math.round(img.naturalWidth*ratio));
@@ -376,6 +378,7 @@ function drawMask(){
         else data[i+3]=0;
     }
     ctx.putImageData(pixels,0,0);
+    maskLimit=prefs.pLimits;
 }
 function redraw(){
     pressed('pClip',prefs.clip);pressed('pPlot',prefs.charts);
@@ -384,7 +387,10 @@ function redraw(){
     $('pWave').hidden=$('pWaveTitle').hidden=prefs.pCharts==='hist';
     if(!review){repaint(true);return;}
     if(clean)return;
-    if(prefs.charts)drawScopes(measure(img,{},null));
+    if(prefs.charts&&scopeMode!==prefs.pCharts){
+        drawScopes(measure(img,{},null));
+        scopeMode=prefs.pCharts;
+    }
     drawMask();
 }
 for(const id of fields){

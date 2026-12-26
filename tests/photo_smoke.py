@@ -84,6 +84,50 @@ def check_drive_swap(p, root):
     print("PASS drive swap during RAW transfer, shutter lock and exact pair on original volume", flush=True)
 
 
+def check_orientation(p, root):
+    # Four unique quadrants expose both rotation and mirroring. Originals stay untouched.
+    image = Image.new("RGB", (360, 240))
+    for i, color in enumerate(("red", "lime", "blue", "white")):
+        x, y = (i % 2)*180, (i // 2)*120
+        image.paste(color, (x, y, x+180, y+120))
+    originals = {}
+    for orientation in range(1, 9):
+        name = f"Rotation-{orientation}.JPG"
+        exif = Image.Exif()
+        exif[274] = orientation
+        image.save(root / name, quality=95, exif=exif)
+        originals[name] = (root / name).read_bytes()
+    until(p, """fetch('/photos?list:0',{headers}).then(r=>r.json()).then(data=>
+        data.items.filter(i=>i.name.startsWith('Rotation-')).length===8)""")
+    problems = p.evaluate("""async () => {
+        async function quadrants(cmd) {
+            const response=await fetch('/photos?'+cmd,{headers});
+            if(!response.ok)throw Error(cmd);
+            const url=URL.createObjectURL(await response.blob());
+            const img=new Image();img.src=url;
+            try {
+                await img.decode();
+                const c=document.createElement('canvas');
+                c.width=c.height=2;
+                const ctx=c.getContext('2d',{willReadFrequently:true});
+                ctx.imageSmoothingEnabled=false;
+                ctx.drawImage(img,0,0,2,2);
+                return [img.naturalWidth>img.naturalHeight,
+                    ...ctx.getImageData(0,0,2,2).data.map(n=>n>127?1:0)].join(',');
+            } finally {URL.revokeObjectURL(url);}
+        }
+        const {items}=await fetch('/photos?list:0',{headers}).then(r=>r.json());
+        const failed=[];
+        for(const item of items.filter(i=>i.name.startsWith('Rotation-'))){
+            if(await quadrants('image:'+item.id)!==await quadrants('thumb:'+item.id))failed.push(item.name);
+        }
+        return failed;
+    }""")
+    assert not problems, problems
+    assert all((root / name).read_bytes() == data for name, data in originals.items())
+    print("PASS thumbnails match browser review for all eight EXIF orientations")
+
+
 def check(p, url, root, ip):
     errors = []
     p.on("pageerror", lambda e: errors.append(str(e)))
@@ -175,6 +219,7 @@ def check(p, url, root, ip):
     until(p, "[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
     p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
     check_drive_swap(p, root)
+    check_orientation(p, root)
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
     expect(p.locator('#log')).to_have_attribute('aria-pressed','true')
