@@ -143,7 +143,7 @@ const effect=makeCanvas(1,1).getContext('2d',{willReadFrequently:true});
 const guide=$('guides').getContext('2d');
 const view=$('view'), stage=$('stage');
 let source='demo', version=0, frameTime=0, lastMeter=-1e4, lastInspect=0, fps=0, frames=0, fpsTime=0;
-let pollTimer, polling, sleeping=false;
+let pollTimer, polling, signalTimer, sleeping=false;
 let opt={}, lut=null, reference=null, compare=null, divide=.5, inspector=false;
 let zoom=1, cx=.5, cy=.5, pointer=[.5,.5], drag=null, frozen=false, afPoint=null;
 let online=false, pending=null, status=null, locked=false, mediaUrl, recorder=null, working=false;
@@ -469,6 +469,7 @@ function feed(image,w,h) {
     if(!$('warning').hidden){
         $('warning').hidden=true;
         sourceBadge();localControls();studio?.update();
+        if(online)watchSignal();
     }
     repaint(changed||source==='demo'||source==='image',true);
     if(sampleRun) {
@@ -842,6 +843,7 @@ function connected(state) {
     for(const id of ['disconnect','camera','rec'])$(id).hidden=!state;
     $('source').lastChild.textContent=state?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     if(!state) {
+        clearTimeout(signalTimer);
         if(dialog.open&&!$('controls').hidden)dialog.close();
         $('telemetry').hidden=true;
         $('battery').textContent=''; $('film').hidden=true;
@@ -868,21 +870,23 @@ async function changeSource(mode) {
         return version;
     } finally {working=false;}
 }
-function checkSignal() {
-    if(!frozen&&!studio?.review&&performance.now()-frameTime>4000) {
-        hint('Нет свежего кадра · Проверь режим Sony');
-    }
+// A stalled PTP transaction can also block status. Check the last displayed
+// frame on a single independent deadline, without resetting a timer per frame.
+function watchSignal() {
+    clearTimeout(signalTimer);
+    if(!online||sleeping||frozen||studio?.review)return;
+    const remaining=4000-(performance.now()-frameTime);
+    if(remaining>0)signalTimer=setTimeout(watchSignal,Math.ceil(remaining));
+    else hint('Нет свежего кадра · Проверь режим Sony');
 }
 async function poll(v) {
     if(v!==version||!online||sleeping||polling===v)return;
     polling=v;
     try{
-        checkSignal();
         const data=await request('status');
         if(!data.online)throw Error('Sony отключена');
         if(v!==version||sleeping)return;
         displayStatus(data);
-        checkSignal();
     }catch(e){
         if(v!==version||sleeping)return;
         if(!e.message.includes('2019')) {
@@ -902,14 +906,19 @@ function resumeFrames(){
 async function stream(v) {
     let bad=0,empty=0,next=0;
     let codec=android && typeof ImageDecoder==='function';
+    watchSignal();
     while(v===version&&online) {
         const start=performance.now();
-        if(sleeping||frozen||studio?.review) {await new Promise(r=>{wakeFrames=r;});continue;}
+        if(sleeping||frozen||studio?.review) {
+            clearTimeout(signalTimer);
+            await new Promise(r=>{wakeFrames=r;});
+            if(v===version)watchSignal();
+            continue;
+        }
         try{
             const res=await fetch('/frame',{headers,cache:'no-store'});
             if(v!==version||sleeping||frozen||studio?.review)continue;
             if(res.status===204){
-                checkSignal();
                 const retry=opt.performance==='light'?24:12;
                 const wait=Math.min(250,retry<<Math.min(5,Math.max(0,empty++-2)));
                 await new Promise(r=>setTimeout(r,wait));
@@ -1187,7 +1196,7 @@ function visibility(){
     if(pause===sleeping)return;
     sleeping=pause;
     if(sleeping){
-        endMeasurement();meterVersion++;clearTimeout(pollTimer);videoRequest=null;
+        endMeasurement();meterVersion++;clearTimeout(pollTimer);clearTimeout(signalTimer);videoRequest=null;
         stopLocal();
         resumeFile=source==='file'&&!video.paused;
         if(resumeFile)video.pause();
@@ -1195,7 +1204,7 @@ function visibility(){
         if(resumeFile)video.play().catch(()=>{});
         resumeFile=false;
         resumeFrames();
-        if(online){clearTimeout(pollTimer);poll(version);}
+        if(online){clearTimeout(pollTimer);watchSignal();poll(version);}
     }
 }
 document.addEventListener('visibilitychange',visibility);
@@ -1203,7 +1212,7 @@ window.addEventListener('beforeunload',event=>{
     if(recorder||saving){event.preventDefault();event.returnValue='';}
 });
 window.addEventListener('pagehide',()=>{
-    version++;clearTimeout(pollTimer);resumeFrames();
+    version++;clearTimeout(pollTimer);clearTimeout(signalTimer);resumeFrames();
     if(online)fetch('/api?cmd=disconnect',{headers,keepalive:true}).catch(()=>{});
     stopLocal();stopMedia();
 });

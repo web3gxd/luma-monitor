@@ -24,7 +24,7 @@ try {
         if ($LASTEXITCODE) { throw "$test failed" }
     }
     if ($Bind) {
-        foreach ($test in 'desktop_smoke', 'photo_smoke') {
+        foreach ($test in 'desktop_smoke', 'reconnect_smoke', 'photo_smoke') {
             & python -B "tests/$test.py" --bind $Bind
             if ($LASTEXITCODE) { throw "$test failed" }
         }
