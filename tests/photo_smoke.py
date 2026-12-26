@@ -20,12 +20,16 @@ mock_sony.PROPS[0x500E] = (6, 1, (1, 2, 3, 4))
 
 
 class StudioCamera(mock_sony.Camera):
+    on_receive = None
+    shutter_count = 0
+
     def __init__(self):
         super().__init__()
         self.pending = []
 
     def call(self, op, key, payload, frame):
         if op == 0x9207 and key == 0xd2c2 and payload == b'\2\0':
+            StudioCamera.shutter_count += 1
             photo = JPEG if self.values[0xD249]==742 else PLAIN
             self.pending.extend([('DSC01234.ARW', RAW), ('DSC01234.JPG', photo)])
         self.values[0xD215] = 0x8000 + len(self.pending)
@@ -34,8 +38,50 @@ class StudioCamera(mock_sony.Camera):
             if op == 0x1008:
                 return 0x2001, bytes(8)+pack('<I', len(data))+bytes(40)+mock_sony.string(name)
             if op == 0x1009:
+                if StudioCamera.on_receive:
+                    hook = StudioCamera.on_receive
+                    StudioCamera.on_receive = None
+                    hook()
                 return 0x2001, self.pending.pop(0)[1]
         return super().call(op, key, payload, frame)
+
+
+def check_drive_swap(p, root):
+    # All three directories are children of this test's private TemporaryDirectory.
+    original = root.with_name("disconnected")
+    replacement = root.with_name("replacement")
+    assert original.parent == replacement.parent == root.parent and not original.exists()
+
+    def swap():
+        root.rename(original)
+        root.mkdir()
+
+    p.keyboard.press("l")
+    expect(p.locator("#pPhoto")).to_be_hidden()
+    assert StudioCamera.shutter_count == 2
+    StudioCamera.on_receive = swap
+    try:
+        p.click("#pTake")
+        expect(p.locator("#pNotice")).to_contain_text("Файл ещё не сохранён")
+        expect(p.locator("#pTake")).to_be_disabled()
+        p.keyboard.press("Space")
+        p.click("#pBack")
+        expect(p.locator("#studio")).to_be_visible()
+        expect(p.locator("#pNotice")).to_contain_text("Файл ещё не сохранён")
+        assert not list(root.iterdir()), "The replacement volume was modified"
+    finally:
+        StudioCamera.on_receive = None
+        if original.exists():
+            if root.exists():
+                root.rename(replacement)
+            original.rename(root)
+    expect(p.locator("#pCaption")).to_contain_text("DSC01234_2.JPG", timeout=10000)
+    expect(p.locator("#pTake")).to_be_enabled()
+    assert StudioCamera.shutter_count == 3
+    assert (root / "DSC01234_2.ARW").read_bytes() == RAW
+    assert (root / "DSC01234_2.JPG").read_bytes() == PLAIN
+    assert not list(replacement.iterdir())
+    print("PASS drive swap during RAW transfer, shutter lock and exact pair on original volume", flush=True)
 
 
 def check(p, url, root, ip):
@@ -128,6 +174,7 @@ def check(p, url, root, ip):
     }""")
     until(p, "[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
     p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
+    check_drive_swap(p, root)
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
     expect(p.locator('#log')).to_have_attribute('aria-pressed','true')

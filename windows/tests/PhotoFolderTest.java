@@ -76,6 +76,45 @@ public final class PhotoFolderTest {
         assert camera.fileCount == 1;
     }
 
+    private static void remap(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        Path detached = root.resolveSibling("original");
+        Files.move(root, detached);
+        enqueue(camera, "P.ARW", RAW);
+        enqueue(camera, "P.JPG", JPEG);
+        try {
+            expectFailure(folder, "pull:0", app);
+            assert folder.hasPendingWrite() && camera.fileCount == 1;
+            Files.createDirectory(root);
+            expectFailure(folder, "pull:0", app);
+            assert folder.hasPendingWrite() && camera.fileCount == 1;
+            assert !Files.exists(root.resolve("P.ARW")) && !Files.exists(root.resolve("P.JPG"));
+        } finally {
+            if (Files.exists(root)) Files.move(root, root.resolveSibling("anotherDrive"));
+            Files.move(detached, root);
+        }
+        assert folder.command("pull:0", app).contains("\"raw\":true");
+        assert !folder.hasPendingWrite() && camera.fileCount == 2;
+        assert Arrays.equals(Files.readAllBytes(root.resolve("P.ARW")), RAW);
+        assert Arrays.equals(Files.readAllBytes(root.resolve("P.JPG")), JPEG);
+    }
+
+    private static void rescan(Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera) throws Exception {
+        enqueue(camera, "A.JPG", JPEG);
+        assert folder.command("pull:0", app).contains("\"id\":1");
+        folder.open(root);
+        enqueue(camera, "A.ARW", RAW);
+        String result = folder.command("pull:0", app);
+        assert result.contains("\"id\":1") && result.contains("\"raw\":true") : result;
+        assert !Files.exists(root.resolve("A_1.ARW"));
+        try {
+            folder.open(root.resolve("A.ARW"));
+            throw new AssertionError("A file cannot be a session");
+        } catch (IOException expected) {
+            assert folder.command("list:0", app).contains("\"id\":1");
+        }
+        folder.command("rate:1:5:1", app);
+    }
+
     private static void changedPhoto(String test, Path root, PhotoFolder folder, Monitor app, PhotoTest.Camera camera)
             throws Exception {
         enqueue(camera, "DSC00001.ARW", RAW);
@@ -173,7 +212,7 @@ public final class PhotoFolderTest {
 
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "remap", "rescan"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -189,6 +228,8 @@ public final class PhotoFolderTest {
                     case "unnamed" -> unnamed(root, folder, app, camera);
                     case "largeRaw" -> largeRaw(root, folder, app, camera);
                     case "catalogue" -> catalogue(root, folder, app);
+                    case "remap" -> remap(root, folder, app, camera);
+                    case "rescan" -> rescan(root, folder, app, camera);
                     case "delete", "raw", "jpg", "sidecar" -> changedPhoto(test, root, folder, app, camera);
                     default -> throw new AssertionError(test);
                 }

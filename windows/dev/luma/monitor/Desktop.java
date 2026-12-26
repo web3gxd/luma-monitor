@@ -78,7 +78,7 @@ public final class Desktop {
                     } catch (Exception e) {
                         if (exchange.getResponseCode()!=-1) return;
                         boolean pending = photos.hasPendingWrite();
-                        String detail = pending ? "Файл ещё не сохранён. Проверь диск и доступ к папке. Оставь монитор открытым."
+                        String detail = pending ? "Файл ещё не сохранён. Верни доступ к исходной папке и оставь монитор открытым."
                                 : e.getMessage()==null ? "Ошибка передачи. Проверь папку и Sony" : e.getMessage();
                         body = ("{\"pending\":" + pending + ",\"error\":" + PhotoFolder.quote(detail)+"}")
                                 .getBytes(StandardCharsets.UTF_8);

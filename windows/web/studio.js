@@ -77,7 +77,7 @@ const roll=panel.querySelector('.roll'),mask=$('pMask');
 let img=$('pImage'),opening=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
-let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false;
+let errorTimer, objectUrl, review=false, pausedVideo=false, writeBlocked=false, folderReady=false;
 const edits=new Map(),thumbnails=new Map();
 const key='photoPrefs';
 const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
@@ -125,7 +125,7 @@ function caption(){
 function controls(){
     $('pSony').textContent=online?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     $('pCam').hidden=!online;
-    $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||status?.rec===1||changing||writeBlocked;
+    $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||!folderReady||status?.rec===1||changing||writeBlocked;
     if(online&&status)for(const name of ['shutter','aperture','iso','wb','ev']){
         const setting=status.settings[name],id='fast-'+name;
         let select=$(id);
@@ -426,11 +426,16 @@ async function sync(choose=false){
     try{
         fetching=command(choose?'choose':((online&&status?.dest===17?'pull:':'list:')+rev));
         const data=await fetching;
-        if(!studio||session!==run||!data.items)return;
+        if(!studio||session!==run)return;
+        if(!choose&&!folderReady&&folder){
+            folderReady=true;
+            showError('');controls();
+        }
+        if(!data.items)return;
+        folderReady=!!data.folder;
         const changed=folder!==data.folder;
         if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
         const ids=new Set(items.map(i=>i.id));
-        if(choose&&data.folder&&data.folder===folder)ids.clear();
         if(!changed&&edits.size){
             const previous=new Map(items.map(item=>[item.id,item]));
             const incoming=new Map(data.items.map(item=>[item.id,item]));
@@ -461,7 +466,10 @@ async function sync(choose=false){
         controls();
         if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
         else renderRoll();
-    }catch(e){showError(e.message);delay=2500;}
+    }catch(e){
+        if(!choose){folderReady=false;controls();}
+        showError(e.message);delay=2500;
+    }
     finally{fetching=null;if(session===run)schedule(delay);}
 }
 action('pDir',async()=>{
@@ -490,7 +498,7 @@ async function closeStudio(){
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
     for(const id of thumbnails.keys())releaseThumbnail(id);
-    edits.clear();items=[];selected=null;rev=0;folder='';renderRoll();
+    edits.clear();items=[];selected=null;rev=0;folder='';folderReady=false;renderRoll();
     $('pFolderName').textContent='Выбрать папку';
     if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});

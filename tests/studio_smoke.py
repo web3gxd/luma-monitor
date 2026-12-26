@@ -28,6 +28,8 @@ def check(page):
                 thumbs.append(cmd)
             if cmd.startswith(("image:", "thumb:")):
                 return route.fulfill(path=WEB / "teton.jpg")
+            if cmd == "choose":
+                return route.fulfill(json=dict(folder="Test", revision=2, items=shots))
             if cmd == "list:0":
                 return route.fulfill(json=dict(folder="Test", revision=1, items=shots))
             if cmd == "end" and blocked:
@@ -63,6 +65,11 @@ def check(page):
         back.click();back.click();
     }""")
     expect(caption).to_contain_text("DSC00002.JPG")
+    with page.expect_response("**/photos?choose"):
+        page.click("#pDir")
+    page.wait_for_timeout(250)
+    expect(caption).to_contain_text("DSC00002.JPG")
+    print("PASS reselecting a folder keeps the selected shot")
     page.locator(".roll button").last.click()
     expect(caption).to_contain_text("DSC00004.JPG")
     assert "thumb:4" not in thumbs, "Decoded the same capture twice"
