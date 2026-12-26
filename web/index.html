@@ -54,29 +54,30 @@ uniform sampler2D inputTex,referenceTex;
 uniform vec4 crop,assist;
 uniform vec3 tint,composite;
 uniform float white;
-float luma(vec3 c){return dot(c,vec3(.2126,.7152,.0722));}
-vec3 palette(float y){
-    if(y<.03)return vec3(.49,.16,.69);
-    if(y<.10)return vec3(.14,.37,.89);
-    if(y>=.975)return vec3(.86,.145,.20);
-    if(y>=.9)return vec3(.835,.77,.20);
-    if(y>=.57&&y<=.645)return vec3(.82,.52,.57);
-    if(y>=.40&&y<=.465)return vec3(.19,.61,.395);
-    return vec3(y);
+float luma(vec3 c){return dot(c,vec3(13933.,46871.,4732.)/65536.);}
+vec3 palette(float code){
+    if(code<8.)return vec3(124.,40.,175.)/255.;
+    if(code<26.)return vec3(36.,94.,226.)/255.;
+    if(code>=249.)return vec3(220.,37.,52.)/255.;
+    if(code>=230.)return vec3(213.,196.,52.)/255.;
+    if(code>=145.&&code<=164.)return vec3(210.,133.,146.)/255.;
+    if(code>=102.&&code<=118.)return vec3(49.,155.,101.)/255.;
+    return vec3(code/255.);
 }
 void main(){
     vec2 pos=crop.xy+(vec2(uv.x,1.-uv.y)-.5)*crop.zw;
     vec3 src=texture(inputTex,pos).rgb;
     float y=luma(src);
-    vec3 rgb=assist.x>0.?palette(y):src;
-    if(y>=assist.y&&mod(gl_FragCoord.x+gl_FragCoord.y,16.)<7.)rgb=vec3(.06);
+    float code=floor(y*255.+.5),level=code/255.;
+    vec3 rgb=assist.x>0.?palette(code):src;
+    if(level>=assist.y&&mod(gl_FragCoord.x+gl_FragCoord.y,16.)<7.)rgb=vec3(.06);
     if(assist.z>=0.){
         float dx=abs(y-luma(textureOffset(inputTex,pos,ivec2(1,0)).rgb));
         float dy=abs(y-luma(textureOffset(inputTex,pos,ivec2(0,1)).rgb));
         if(dx+dy>assist.z)rgb=tint;
     }
-    if(y>=white)rgb=vec3(1.,.07,.1);
-    if(y<=composite.z)rgb=vec3(.08,.31,1.);
+    if(level>=white)rgb=vec3(1.,.07,.1);
+    if(level<=composite.z)rgb=vec3(.08,.31,1.);
     if(assist.w>=0.){
         float alpha=clamp((src.g-max(src.r,src.b)-assist.w)*12.,0.,1.);
         vec3 bg=composite.y>0.?texture(referenceTex,pos).rgb:vec3(.03);

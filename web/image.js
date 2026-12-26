@@ -29,7 +29,7 @@ function parseCube(text) {
             if (!n || cells.length !== 3 || index >= table.length) fail();
             for (const cell of cells) {
                 table[index++] = Number(cell);
-                if (!Number.isFinite(table[index-1])) fail();
+                if (!Number.isFinite(table[index-1]) || Math.abs(table[index-1])>65504) fail();
             }
         }
     }

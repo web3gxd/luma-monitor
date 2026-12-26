@@ -116,16 +116,27 @@ async function request(cmd) {
 if(!android) setInterval(()=>request('ping').catch(()=>{}),15000);
 
 let gpu=null,screenCtx;
+const gpuCanvas=$('screen');
 function useSoftware() {
-    const node=$('screen'),next=node.cloneNode(false);
-    node.replaceWith(next);gpu=null;
+    const next=gpuCanvas.cloneNode(false);
+    gpuCanvas.replaceWith(next);gpu=null;
     screenCtx=next.getContext('2d');
 }
-try {gpu=monitorGpu($('screen'));}catch(e){console.warn(e.message);}
+try {gpu=monitorGpu(gpuCanvas);}catch(e){console.warn(e.message);}
 if(!gpu)useSoftware();
-else $('screen').addEventListener('webglcontextlost',()=>{
-    useSoftware();refreshOptions();notify('Ускорение недоступно · включён запасной режим');
-});
+else {
+    gpuCanvas.addEventListener('webglcontextlost',e=>{
+        e.preventDefault();
+        if(!gpu)return;
+        useSoftware();refreshOptions();notify('Ускорение недоступно · включён запасной режим');
+    });
+    gpuCanvas.addEventListener('webglcontextrestored',()=>{
+        try {gpu=monitorGpu(gpuCanvas);}catch(e){console.warn(e.message);}
+        if(!gpu)return;
+        $('screen').replaceWith(gpuCanvas);screenCtx=null;
+        refreshOptions();
+    });
+}
 const original=makeCanvas(1,1), raw=original.getContext('2d',{willReadFrequently:!gpu,alpha:false});
 const effect=makeCanvas(1,1).getContext('2d',{willReadFrequently:true});
 const guide=$('guides').getContext('2d');
@@ -342,7 +353,7 @@ function drawFrame(ctx,image,w,h) {
 let meterVersion=0;
 function repaint(force=false,newFrame=false) {
     if(original.width===1)return;
-    if(force)size();
+    if(force){meterVersion++;size();}
     const look=studio?studio.look():locked?{...opt,limits:false,peak:false,zebra:false,false:false,key:false,overlay:false}:opt;
     if(gpu)gpu.render(original,look,reference,lut,viewZoom(),locked||studio ? .5 : cx,locked||studio ? .5 : cy,newFrame);
     else {
@@ -354,10 +365,10 @@ function repaint(force=false,newFrame=false) {
     if(studio){studio.meters(now,force);return;}
     if(!locked && (!newFrame || force || inspector && now-lastInspect>=200)){guides();lastInspect=now;}
     if((now-lastMeter>=budget.meter || force) && !document.body.classList.contains('hideSide') && !locked && !document.hidden) {
-        const seq=++meterVersion;
-        if(gpu && !force && newFrame && !['demo','image'].includes(source))
-            gpu.meter(sample=>{if(seq===meterVersion&&!locked&&!document.hidden)displayMeters(sample);});
-        else displayMeters(gpu?gpu.meter():measure(original,opt,lut));
+        if(gpu && !force && newFrame) {
+            const seq=meterVersion;
+            if(!gpu.meter(sample=>{if(seq===meterVersion&&!locked&&!document.hidden)displayMeters(sample);}))return;
+        }else displayMeters(gpu?gpu.meter():measure(original,opt,lut));
         lastMeter=now;
     }
 }
@@ -454,7 +465,7 @@ function feed(image,w,h) {
     }
     if(changed||frames===0&&!mobile)$('pixels').textContent=w+'×'+h+(['demo','image'].includes(source)||!fps?'':'  '+fps+' fps');
     if(!$('warning').hidden)$('warning').hidden=true;
-    repaint(changed,true);
+    repaint(changed||source==='demo'||source==='image',true);
     if(sampleRun) {
         if(sampleRun.last)sampleRun.gaps.push(start-sampleRun.last);
         sampleRun.last=start;
@@ -503,7 +514,8 @@ action('zoom',()=>{
 action('inspect',()=>{inspector=!inspector;pressed('inspect',inspector);guides();});
 action('freeze',()=>{
     frozen=!frozen;pressed('freeze',frozen);
-    if(!frozen)resumeFrames();
+    if(frozen)repaint(true);
+    else resumeFrames();
     $('badge').textContent=frozen?'СТОП-КАДР':source.toUpperCase();
     $('badge').hidden=!frozen&&!opt.osd;
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));

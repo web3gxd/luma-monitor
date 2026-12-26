@@ -54,7 +54,8 @@ function monitorGpu(canvas) {
     texture(2,gl.TEXTURE_3D);
     function uploadCube(data,n) {
         gl.activeTexture(gl.TEXTURE2);
-        gl.texImage3D(gl.TEXTURE_3D,0,gl.RGBA8,n,n,n,0,gl.RGBA,gl.UNSIGNED_BYTE,data);
+        // Imported LUTs may overshoot 0–1. Mix before clipping, as on the CPU.
+        gl.texImage3D(gl.TEXTURE_3D,0,gl.RGB16F,n,n,n,0,gl.RGB,gl.FLOAT,data);
     }
     uploadCube(null,1);
     texture(5,gl.TEXTURE_3D);
@@ -100,9 +101,7 @@ function monitorGpu(canvas) {
             dirty=true;
         }
         if(cube && cube!==cachedCube) {
-            const data=new Uint8ClampedArray(cube.n**3*4);
-            for(let i=0;i<cube.table.length;i++)data[Math.floor(i/3)*4+i%3]=255*cube.table[i];
-            uploadCube(new Uint8Array(data.buffer),cube.n);cachedCube=cube;dirty=true;
+            uploadCube(cube.table,cube.n);cachedCube=cube;dirty=true;
             gl.useProgram(grade.p);
             gl.uniform1f(grade.gridSize,cube.n);
             gl.uniform3fv(grade.domainMin,cube.low);
@@ -155,7 +154,7 @@ function monitorGpu(canvas) {
     gl.bufferData(gl.PIXEL_PACK_BUFFER,pixels.byteLength,gl.STREAM_READ);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);
     function meter(onReady) {
-        if(download && onReady)return;
+        if(download && onReady)return false;
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER,gradedFrame());
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,tiny);
         gl.blitFramebuffer(0,0,width,height,0,0,256,144,gl.COLOR_BUFFER_BIT,gl.NEAREST);
@@ -167,8 +166,10 @@ function monitorGpu(canvas) {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);
         // Avoid blocking a live frame on GPU readback. A static view can be measured immediately.
         download=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+        if(!download)return false;
         gl.flush();
         function collect() {
+            if(gl.isContextLost())return;
             const result=gl.clientWaitSync(download,0,0);
             if(result===gl.TIMEOUT_EXPIRED){requestAnimationFrame(collect);return;}
             gl.deleteSync(download);download=null;
@@ -179,6 +180,7 @@ function monitorGpu(canvas) {
             onReady(histogram(pixels));
         }
         requestAnimationFrame(collect);
+        return true;
     }
     function inspect(u,v) {
         gl.bindFramebuffer(gl.FRAMEBUFFER,gradedFrame());

@@ -32,8 +32,9 @@ def shader_tags(web):
 
 def assets(before=None):
     bench = '<!doctype html><meta charset="UTF-8">' + shader_tags(WEB)
-    bench += '<script src="/image.js"></script><script src="/gpu.js"></script>'
+    bench += '<script src="/resolve.js"></script><script src="/image.js"></script><script src="/gpu.js"></script>'
     files = {
+        "/resolve.js": ("text/javascript", (WEB / "resolve.js").read_bytes()),
         "/image.js": ("text/javascript", (WEB / "image.js").read_bytes()),
         "/gpu.js": ("text/javascript", (WEB / "gpu.js").read_bytes()),
         "/teton.jpg": ("image/jpeg", (WEB / "teton.jpg").read_bytes()),
@@ -71,9 +72,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 BENCHMARK = """
-async () => {
+async curve => {
     const w=1024, h=576, warmup=16, batch=96;
-    const opt={log:true,curve:'soft',peak:true,peakColor:1,sensitivity:61,
+    const opt={log:true,curve,peak:true,peakColor:1,sensitivity:61,
         limits:true,showWhite:true,white:98,showBlack:true,black:2};
     const img = new Image();
     img.src='/teton.jpg';
@@ -302,7 +303,7 @@ def measure(playwright, origin, args):
     with playwright.chromium.launch(channel="chromium", headless=True, args=flags) as browser:
         page = browser.new_page(permissions=[])
         page.goto(origin)
-        result = page.evaluate(COMPARE, args.bitmap) if args.before else page.evaluate(BENCHMARK)
+        result = page.evaluate(COMPARE, args.bitmap) if args.before else page.evaluate(BENCHMARK, args.curve)
         gpu = browser.new_browser_cdp_session().send("SystemInfo.getInfo")["gpu"]
         result.update(
             chromium=browser.version,
@@ -316,6 +317,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, help="Local snapshot containing gpu.js and index.html to compare")
     parser.add_argument("--bitmap", action="store_true", help="Compare direct ImageBitmap uploads instead of canvas")
+    parser.add_argument("--curve", choices=("soft","linear","resolve"), default="resolve",
+                        help="Profile for the standalone CPU/GPU check (default: resolve)")
     args = parser.parse_args()
     if args.bitmap and not args.before:
         parser.error("--bitmap requires --before")

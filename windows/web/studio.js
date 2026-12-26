@@ -341,8 +341,10 @@ function drawScopes(data){
 function meters(now,force){
     if(review||clean||!prefs.charts||document.hidden||(!force&&now-lastPlot<budget.meter))return;
     lastPlot=now;
-    if(gpu&&!force)gpu.meter(data=>{if(studio&&!review&&!clean&&prefs.charts)drawScopes(data);});
-    else drawScopes(measure(original,{},null));
+    if(gpu&&!force){
+        const seq=meterVersion;
+        gpu.meter(data=>{if(seq===meterVersion&&studio&&!review&&!clean&&prefs.charts&&!document.hidden)drawScopes(data);});
+    }else drawScopes(measure(original,{},null));
 }
 function drawMask(){
     mask.hidden=!prefs.clip;
