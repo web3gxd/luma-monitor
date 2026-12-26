@@ -1,0 +1,218 @@
+package dev.luma.monitor;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+
+/** Synthetic tether queue, packed WIA responses and IPv4 loopback only. */
+public final class PhotoTest {
+    private static final byte[] JPEG = {-1, -40, -1, 23, -1, -39};
+    private static final byte[] RAW = new byte[24 * 1024 * 1024 + 19];
+
+    private static void check(boolean ok) {
+        if (!ok) throw new AssertionError();
+    }
+
+    private static ByteBuffer bytes(int capacity) {
+        return ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static void string(ByteBuffer b, String value) {
+        b.put((byte) (value.length() + 1)).put((value + "\0").getBytes(StandardCharsets.UTF_16LE));
+    }
+
+    private static void property(ByteBuffer b, int code, int value) {
+        b.putShort((short) code).putShort((short) 4).putShort((short) 0x100)
+                .putShort((short) 0).putShort((short) value).put((byte) 0);
+    }
+
+    private static final class Camera implements Transport, Monitor.PhotoReader {
+        final ArrayDeque<Monitor.PhotoFile> queue = new ArrayDeque<>();
+        final List<Integer> buttons = new ArrayList<>();
+        int dest = 0x11, state = 0, infoCount, fileCount, error, reportedSize, expectedSize;
+        boolean brokenName, failPress;
+        Thread owner;
+
+        @Override public byte[] call(int op, byte[] out, int... params) throws IOException {
+            if (owner == null) owner = Thread.currentThread();
+            check(owner == Thread.currentThread());
+            ByteBuffer b = bytes(128);
+            switch (op) {
+                case 0x1001:
+                    b.position(31);
+                    string(b, "Sony");
+                    string(b, "ZV-E10");
+                    break;
+                case 0x1002: case 0x1003: case 0x9201: case 0x9202: break;
+                case 0x9209:
+                    b.putLong(4);
+                    property(b, 0xD215, state);
+                    property(b, 0xD222, dest);
+                    property(b, 0xD249, 22);
+                    property(b, 0xD21D, 0);
+                    break;
+                case 0x9207:
+                    check(out.length == 2 && out[1] == 0);
+                    buttons.add(params[0] * 16 + out[0]);
+                    if (failPress && params[0] == 0xD2C2 && out[0] == 2) throw new PtpError(0x2019);
+                    break;
+                case 0x1008:
+                    check(params.length == 1 && params[0] == 0xFFFFC001 && out == null);
+                    infoCount++;
+                    if (error != 0) throw new PtpError(error);
+                    Monitor.PhotoFile first = queue.getFirst();
+                    b.putShort(4, (short) (first.bytes() == RAW ? 0xb101 : 0x3801));
+                    b.putInt(8, reportedSize != 0 ? reportedSize : first.bytes().length);
+                    b.position(52);
+                    if (brokenName) b.put((byte) 250);
+                    else string(b, first.name());
+                    break;
+                case 0x1009:
+                    check(params.length == 1 && params[0] == 0xFFFFC001 && out == null);
+                    check(expectedSize == (reportedSize != 0 ? reportedSize : queue.getFirst().bytes().length));
+                    expectedSize = 0;
+                    fileCount++;
+                    byte[] data = queue.removeFirst().bytes();
+                    state = 0x8000 + queue.size();
+                    return data;
+                default: throw new AssertionError("Unexpected operation " + op);
+            }
+            return Arrays.copyOf(b.array(), b.position());
+        }
+
+        @Override public byte[] readPhoto(int size) throws IOException {
+            expectedSize = size;
+            return call(0x1009, null, Monitor.PHOTO_HANDLE);
+        }
+
+        @Override public void close() { check(owner == Thread.currentThread()); }
+    }
+
+    private static void queue() throws Exception {
+        Camera camera = new Camera();
+        camera.queue.add(new Monitor.PhotoFile("DSC00123.ARW", RAW));
+        camera.queue.add(new Monitor.PhotoFile("DSC00123.JPG", JPEG));
+        try (Monitor monitor = new Monitor(() -> camera, UUID.randomUUID())) {
+            check(monitor.takePhotoFile() == null);
+            check(monitor.command("usb").contains("\"online\":true"));
+            for (int state : new int[]{0, 1, 2, 0x8000, 0xffff}) {
+                camera.state = state;
+                check(monitor.takePhotoFile() == null);
+            }
+            camera.state = 0x8002;
+            camera.dest = 1;
+            check(monitor.command("photo").contains("\"error\""));
+            check(monitor.takePhotoFile() == null);
+            camera.dest = 0x10;
+            check(monitor.takePhotoFile() == null && camera.infoCount == 0 && camera.buttons.isEmpty());
+            camera.dest = 0x11;
+            camera.failPress = true;
+            check(monitor.command("photo").contains("\"error\""));
+            check(camera.buttons.equals(List.of(0xD2C12, 0xD2C22, 0xD2C21, 0xD2C11)));
+            for (int error : new int[]{0x2019, 0x2009}) {
+                camera.error = error;
+                check(monitor.takePhotoFile() == null);
+            }
+            camera.error = 0;
+            for (int size : new int[]{-1, Monitor.MAX_PHOTO_BYTES + 1, 0}) {
+                camera.reportedSize = size;
+                camera.brokenName = size == 0;
+                try { monitor.takePhotoFile(); throw new AssertionError(); } catch (IOException expected) { }
+            }
+            camera.brokenName = false;
+            check(camera.fileCount == 0);
+            for (Monitor.PhotoFile file : List.copyOf(camera.queue)) {
+                Monitor.PhotoFile result = monitor.takePhotoFile();
+                check(file.name().equals(result.name()) && Arrays.equals(file.bytes(), result.bytes()));
+            }
+            check(camera.fileCount == 2 && monitor.takePhotoFile() == null);
+            camera.queue.add(new Monitor.PhotoFile("DSC00124.JPG", JPEG));
+            camera.state = 0x8001;
+            camera.reportedSize = JPEG.length + 1;
+            try { monitor.takePhotoFile(); throw new AssertionError(); } catch (IOException expected) { }
+        }
+    }
+
+    private static void wia() throws IOException {
+        ByteBuffer request = bytes(38);
+        check(WinUsb.encode(request, 0x1009, null, 0xFFFFC001) == 38);
+        check(request.getInt(10) == 0xFFFFC001 && request.getInt(30) == 1 && request.getInt(34) == 3);
+        ByteBuffer reply = ByteBuffer.allocateDirect(RAW.length + 30).order(ByteOrder.LITTLE_ENDIAN);
+        reply.putShort((short) 0x2001).position(30).put(RAW);
+        check(Arrays.equals(WinUsb.decode(reply, reply.capacity()), RAW));
+        try { WinUsb.decode(reply, reply.capacity() + 1); throw new AssertionError(); } catch (IOException expected) { }
+    }
+
+    private static void receive(Socket socket, int type) throws IOException {
+        socket.setSoTimeout(5000);
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        int n = Integer.reverseBytes(in.readInt());
+        check(n >= 8 && n <= 256 && Integer.reverseBytes(in.readInt()) == type);
+        ByteBuffer body = bytes(n - 8);
+        in.readFully(body.array());
+        if (type == 6) check(body.getShort(4) == 0x1009 && body.getInt(10) == 0xFFFFC001);
+    }
+
+    private static void send(Socket socket, int type, ByteBuffer body) throws IOException {
+        socket.getOutputStream().write(bytes(8).putInt(8 + body.capacity()).putInt(type).array());
+        socket.getOutputStream().write(body.array());
+    }
+
+    private static void simulate(ServerSocket server) throws IOException {
+        try (Socket control = server.accept()) {
+            receive(control, 1);
+            send(control, 2, bytes(26).putInt(3));
+            try (Socket events = server.accept()) {
+                receive(events, 3);
+                send(events, 4, bytes(0));
+                receive(control, 6);
+                send(control, 9, bytes(12).putInt(0).putLong(-1));
+                send(control, 10, bytes(11).putInt(0).put(RAW, 0, 7));
+                send(control, 12, bytes(4 + RAW.length - 7).putInt(0).put(RAW, 7, RAW.length - 7));
+                send(control, 7, bytes(6).putShort((short) 0x2001).putInt(0));
+                receive(control, 6);
+                send(control, 9, bytes(12).putInt(1).putLong(JPEG.length + 1));
+                check(control.getInputStream().read() == -1);
+            }
+        }
+    }
+
+    private static void wifi() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket server = new ServerSocket(0, 2, local)) {
+            server.setSoTimeout(5000);
+            FutureTask<Void> simulation = new FutureTask<>(() -> { simulate(server); return null; });
+            new Thread(simulation).start();
+            try (Wifi wifi = new Wifi(new InetSocketAddress(local, server.getLocalPort()), UUID.randomUUID())) {
+                check(Arrays.equals(wifi.readPhoto(RAW.length), RAW));
+                try { wifi.readPhoto(JPEG.length); throw new AssertionError(); } catch (IOException expected) { }
+            } finally {
+                simulation.get(6, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (int i = 0; i < RAW.length; i++) RAW[i] = (byte) (i * 13);
+        RAW[0] = RAW[1] = 'I';
+        RAW[2] = 42;
+        RAW[3] = 0;
+        queue();
+        wia();
+        wifi();
+        System.out.println("Tether queue, WIA packets and PTP/IP loopback OK");
+    }
+}

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LUMA Monitor</title>
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="app.css">
+<script id="gradePass" type="x-shader/x-fragment">
+#version 300 es
+precision highp float;
+in vec2 uv;
+out vec4 frag;
+uniform sampler2D inputTex;
+uniform highp sampler3D cubeTex;
+uniform highp sampler3D resolveTex;
+uniform float strength, gridSize;
+uniform vec3 domainMin, domainScale;
+uniform int profile;
+uniform int screenFlip;
+void main() {
+    // The grade pass always runs at source resolution. Avoid filtering neighbouring pixels.
+    ivec2 size=textureSize(inputTex,0),pos=ivec2(gl_FragCoord.xy);
+    if(screenFlip!=0)pos.y=size.y-1-pos.y;
+    if(screenFlip<0)pos.x=size.x-1-pos.x;
+    vec3 rgb=texelFetch(inputTex,pos,0).rgb;
+    if(profile==3){
+        rgb=texture(resolveTex,(rgb*32.+.5)/33.).rgb;
+    }else if(profile!=0){
+        const vec3 p=vec3(.335);
+        if(profile==1){
+            bvec3 low=lessThanEqual(rgb,p);
+            vec3 scale=mix(1.-p,p,low);
+            vec3 x=mix(1.-rgb,rgb,low)/scale;
+            vec3 t=scale*pow(x,vec3(1.3));
+            rgb=mix(1.-t,t,low);
+        }else rgb=(rgb-p)*1.3+p;
+        float y=dot(rgb,vec3(.2126,.7152,.0722));
+        rgb=clamp(mix(vec3(y),rgb,1.22),0.,1.);
+    }
+    if(strength>0.){
+        vec3 pos=clamp((rgb-domainMin)*domainScale,0.,1.);
+        rgb=mix(rgb,texture(cubeTex,(pos*(gridSize-1.)+.5)/gridSize).rgb,strength);
+    }
+    frag=vec4(rgb,1.);
+}
+</script>
+<script id="viewPass" type="x-shader/x-fragment">
+#version 300 es
+precision highp float;
+in vec2 uv;
+out vec4 frag;
+uniform sampler2D inputTex,referenceTex;
+uniform vec4 crop,assist;
+uniform vec3 tint,composite;
+uniform float white;
+float luma(vec3 c){return dot(c,vec3(.2126,.7152,.0722));}
+vec3 palette(float y){
+    if(y<.03)return vec3(.49,.16,.69);
+    if(y<.10)return vec3(.14,.37,.89);
+    if(y>=.975)return vec3(.86,.145,.20);
+    if(y>=.9)return vec3(.835,.77,.20);
+    if(y>=.57&&y<=.645)return vec3(.82,.52,.57);
+    if(y>=.40&&y<=.465)return vec3(.19,.61,.395);
+    return vec3(y);
+}
+void main(){
+    vec2 pos=crop.xy+(vec2(uv.x,1.-uv.y)-.5)*crop.zw;
+    vec3 src=texture(inputTex,pos).rgb;
+    float y=luma(src);
+    vec3 rgb=assist.x>0.?palette(y):src;
+    if(y>=assist.y&&mod(gl_FragCoord.x+gl_FragCoord.y,16.)<7.)rgb=vec3(.06);
+    if(assist.z>=0.){
+        float dx=abs(y-luma(textureOffset(inputTex,pos,ivec2(1,0)).rgb));
+        float dy=abs(y-luma(textureOffset(inputTex,pos,ivec2(0,1)).rgb));
+        if(dx+dy>assist.z)rgb=tint;
+    }
+    if(y>=white)rgb=vec3(1.,.07,.1);
+    if(y<=composite.z)rgb=vec3(.08,.31,1.);
+    if(assist.w>=0.){
+        float alpha=clamp((src.g-max(src.r,src.b)-assist.w)*12.,0.,1.);
+        vec3 bg=composite.y>0.?texture(referenceTex,pos).rgb:vec3(.03);
+        rgb=mix(rgb,bg,alpha);
+    }else if(composite.x>0.)rgb=mix(rgb,texture(referenceTex,pos).rgb,composite.x);
+    frag=vec4(rgb,1.);
+}
+</script>
+<script defer src="resolve.js"></script>
+<script defer src="image.js"></script>
+<script defer src="gpu.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<div id="dock">
+    <nav id="left" class="rail" aria-label="Инструменты монитора"></nav>
+    <nav id="right" class="rail" aria-label="Камера и просмотр"></nav>
+</div>
+<button id="layout" title="Сменить раскладку" data-icon="layout" hidden></button>
+<div id="topInfo"></div>
+<button id="phoneMenu" data-icon="more" title="Быстрые действия" hidden></button>
+<button id="clean" hidden>Скрыть интерфейс</button>
+<header>
+    <div class="brand"><img src="mark.svg" alt="">LUMA <small>MONITOR</small></div>
+    <button id="source" class="primary" data-icon="connect">Подключить Sony</button>
+    <button id="photoMode" data-icon="camera" hidden>Фото</button>
+    <button id="log" title="Моя проявка · S-Log2 / ITU709 Matrix" data-icon="curve">S-Log2</button>
+    <button id="limits" data-icon="limits" title="Красные света и синие тени"><span>Клиппинг</span></button>
+    <span id="battery"></span>
+    <div class="space"></div>
+    <button id="media" data-icon="folder" title="Открыть файл или запись"><span>Медиа</span></button>
+    <button id="bright" data-icon="sun" title="Максимальная яркость" hidden></button>
+    <button id="side" data-icon="panel" title="Видеоскопы и ассистенты"></button>
+    <button id="lock" data-icon="lock" title="Блокировка касаний"></button>
+    <button id="full" data-icon="full" title="Во весь экран"></button>
+</header>
+<main>
+    <section id="stage">
+        <div id="view">
+            <canvas id="screen"></canvas>
+            <canvas id="guides"></canvas>
+            <div id="badge">ДЕМО</div>
+            <div id="look" hidden>709 MATRIX　·　+0.3 EV</div>
+            <div id="telemetry" hidden></div>
+            <div id="film" hidden></div>
+            <div id="warning" hidden></div>
+            <div id="reading" hidden></div>
+            <div id="split" hidden></div>
+            <div id="legend" hidden>0　 10　 20　 40　 50　 60　 75　 90　 100</div>
+        </div>
+        <div id="player" hidden><button id="play" data-icon="play" title="Пуск / пауза"></button><input id="seek" aria-label="Время" type="range" min="0" max="1" step=".01"><span id="elapsed"></span></div>
+    </section>
+    <aside>
+        <div id="signal"><span id="processing">ВХОД</span><button id="power" title="Профиль производительности">Medium</button></div>
+        <div class="scope">
+            <div class="chartTitle"><select id="plot" aria-label="Верхний график"><option value="rgb">Гистограмма RGB</option><option value="hist">Гистограмма Y</option><option value="vector">Вектороскоп</option><option value="wave">Вейвформ</option><option value="parade">RGB-парад</option></select></div>
+            <canvas id="chart1" width="520" height="210"></canvas>
+            <div id="clip"><span id="lowPct"></span><span id="highPct"></span></div>
+        </div>
+        <div class="scope">
+            <div class="chartTitle"><select id="plot2" aria-label="Нижний график"><option value="wave">Вейвформ</option><option value="parade">RGB-парад</option><option value="vector">Вектороскоп</option></select><b id="levels">Y · %</b></div>
+            <canvas id="chart2" width="520" height="222"></canvas>
+        </div>
+        <div id="tools">
+            <div class="chartTitle">Ассистенты<button id="options" data-icon="tune" title="Настройки ассистентов"></button></div>
+            <div id="toggles">
+                <button id="zebra" data-icon="zebra">Зебра</button>
+                <button id="peak" data-icon="peak">Пикинг</button>
+                <button id="false" data-icon="layers">False color</button>
+                <button id="grid" data-icon="grid">Сетка</button>
+                <button id="lut" data-icon="cube">LUT</button>
+                <button id="more" data-icon="more">Ещё</button>
+            </div>
+        </div>
+    </aside>
+</main>
+<footer>
+    <div id="pixels">—</div>
+    <div class="strip">
+        <button id="camera" data-icon="camera" hidden>Камера</button>
+        <button id="zoom" data-icon="zoom" title="Увеличение, затем перетащи кадр">1×</button>
+        <button id="inspect" data-icon="cross" title="Инспектор яркости и RGB"></button>
+        <button id="freeze" data-icon="pause" title="Стоп-кадр"></button>
+        <button id="compare" data-icon="split" title="Сравнить с текущим кадром"></button>
+        <button id="still" data-icon="save" title="Сохранить кадр превью"></button>
+        <button id="quick" data-icon="tune" title="Ассистенты"></button>
+    </div>
+    <div class="space"></div>
+    <button id="mic" data-icon="mute" title="Микрофон для записи превью"></button>
+    <button id="local"><i></i><span>Запись превью</span></button>
+    <button id="rec" hidden><i></i><span>REC Sony</span></button>
+</footer>
+<button id="unlock" data-icon="lock" hidden>Разблокировать</button>
+<div id="toast" role="status" hidden></div>
+<dialog id="dialog">
+    <div class="dialogTitle"><h2></h2><button id="close" data-icon="close" title="Закрыть"></button></div>
+    <section id="sources" hidden>
+        <div id="savedCameras"></div>
+        <p id="connectState" role="status"></p>
+        <button id="disconnect" class="wide" hidden>Отключить Sony</button>
+        <button id="usb" class="wide primary" data-icon="usb">Подключить по USB</button>
+        <div class="row"><input id="ip" type="text" inputmode="decimal" aria-label="Локальный IP камеры" placeholder="IP или автопоиск"><button id="wifi" data-icon="wifi">Wi-Fi</button></div>
+        <button id="direct" class="link">Подставить 192.168.122.1</button>
+        <details><summary>Настройка камеры</summary>
+        <p>На ZV-E10 отключи подключение к смартфону и включи <strong>Сеть → PC Remote</strong>. Выбери способ подключения на камере.</p>
+        <p>Для Wi-Fi Direct подключись к сети Sony. Через роутер при первом запуске открой Pairing на камере.</p>
+        </details>
+        <p class="notice">Для фото выбери Camera Only или PC + Camera. При PC Only снимок можно потерять.</p>
+        <button id="uvc" class="wide" data-icon="monitor">USB Streaming / HDMI-захват</button>
+        <div id="devices"></div>
+    </section>
+    <section id="files" hidden>
+        <button class="wide primary" id="browse" data-icon="folder">Открыть фото или видео</button>
+        <button class="wide" id="demo" data-icon="mountain">Демо · Grand Teton</button>
+        <p>Записи этой сессии доступны ниже. Сохранённые файлы можно открыть из загрузок.</p>
+        <div id="takes"></div>
+    </section>
+    <section id="settings" hidden>
+        <nav id="categories">
+            <button data-tab="frameTools">Кадр</button>
+            <button data-tab="lightTools">Свет</button>
+            <button data-tab="colorTools">Цвет</button>
+            <button data-tab="energy">Ресурсы</button>
+        </nav>
+        <div id="frameTools" class="tab">
+        <div id="phoneTools"></div>
+        <label id="layoutChoice">Раскладка<select id="arrangement"><option value="panel">Пульт справа</option><option value="studio">Скоп справа</option><option value="edges">По краям</option></select></label>
+        <label><input id="useGrid" type="checkbox">Сетка<select id="lines"><option value="3">3 × 3</option><option value="4">4 × 4</option><option value="phi">Золотое сечение</option><option value="6">6 × 6</option></select></label>
+        <label>Центр кадра<select id="center"><option value="dot">Точка</option><option value="cross">Перекрестие</option><option value="both">Точка и крест</option><option value="none">Скрыть</option></select></label>
+        <label><input type="checkbox" id="safe" checked>Safe zone <output id="safeValue"></output><input type="range" min="60" max="100" step="1" value="94" id="safeSize"></label>
+        <label><input type="checkbox" id="crop">Обрезать видоискатель по safe zone</label>
+        <p>Процент задаёт видимую долю ширины и высоты. Файлы останутся полными.</p>
+        <label>Рамка<select id="matte"><option value="0">Без рамки</option><option value="2.39">2.39:1</option><option value="1.85">1.85:1</option><option value="1.77778">16:9</option><option value="1.33333">4:3</option><option value="1">1:1</option><option value=".8">4:5</option><option value=".5625">9:16</option></select></label>
+        <label>Анаморфот<select id="desqueeze"><option>1</option><option>1.25</option><option>1.33</option><option>1.5</option><option>1.6</option><option>1.8</option><option>2</option></select></label>
+        <label><input type="checkbox" id="flip">Зеркало</label>
+        <label><input type="checkbox" id="osd" checked>Сведения камеры</label>
+        </div>
+        <div id="lightTools" class="tab" hidden>
+        <h3>S-Log2 · ITU709 Matrix</h3>
+        <label><input id="useLog" type="checkbox">Моя проявка<select id="curve"><option value="resolve">Resolve · 33³</option><option value="soft">S-кривая</option><option value="linear">Линейная</option></select></label>
+        <div class="recipe"><span>Contrast<b>1.300</b></span><span>Pivot<b>0.335</b></span><span>Sat<b>×1.22</b></span><span>Цель EV<b>+0.3</b></span></div>
+        <p>Resolve · 33³ воспроизводит цвет из твоего экспорта. +0,3 EV — ориентир для съёмки. Экспозиция превью не меняется.</p>
+        <label><input type="checkbox" id="showWhite" checked>Света <output id="hi"></output><input id="white" type="range" min="85" max="100" value="98"></label>
+        <label><input type="checkbox" id="showBlack" checked>Тени <output id="lo"></output><input id="black" type="range" min="0" max="15" value="2"></label>
+        <label><input id="useLimits" type="checkbox">Показывать клиппинг</label>
+        <h3>Экспозиция и резкость</h3>
+        <label><input id="useZebra" type="checkbox">Зебра от <output id="zval"></output><input type="range" id="threshold" min="45" max="100" value="95"></label>
+        <label><input id="usePeak" type="checkbox">Пикинг<input type="range" id="sensitivity" min="1" max="100" value="61"></label>
+        <label>Цвет контура<select id="peakColor"><option value="1">Зелёный</option><option value="0">Красный</option><option value="2">Голубой</option></select></label>
+        <label><input id="useFalse" type="checkbox">False color</label>
+        </div>
+        <div id="colorTools" class="tab" hidden>
+        <h3>Цвет и наложение</h3>
+        <button class="wide" id="loadLut" data-icon="cube">Загрузить 3D LUT · .cube</button>
+        <label><input type="checkbox" id="useLut">Сила LUT<input id="amount" type="range" value="100"></label>
+        <label><input type="checkbox" id="key">Хромакей · зелёный<input type="range" id="keyLevel" min="1" max="80" value="18"></label>
+        <button class="wide" id="loadRef" data-icon="layers">Открыть фон или референс</button>
+        <label><input type="checkbox" id="overlay">Наложение<input type="range" id="opacity" min="1" max="100" value="40"></label>
+        </div>
+        <div id="energy" class="tab" hidden>
+        <label>Профиль<select id="performance"><option value="medium">Medium</option><option value="light">Light</option><option value="high">High</option></select></label>
+        <p id="budget"></p>
+        <div id="metrics"></div>
+        <button class="wide" id="measure">Замерить 10 секунд</button>
+        <label id="sleepOption"><input id="awake" type="checkbox" checked>Не гасить экран</label>
+        <p>Пикинг, зебра и скопы учитывают проявку и LUT. Метки клиппинга показывают пороги яркости превью, а не пределы сенсора. Файлы сохраняются без обработки.</p>
+        <button id="reset" class="wide">Сбросить ассистенты</button>
+        </div>
+    </section>
+    <section id="controls" hidden>
+        <div id="summary"></div>
+        <div class="row"><button data-cmd="af">AF</button><button data-cmd="cancel">Отмена AF</button><button data-cmd="photo" id="photo">Фото на SD</button></div>
+        <div class="row"><button data-cmd="mf:-3">−−</button><button data-cmd="mf:-1">−</button>MF<button data-cmd="mf:1">+</button><button data-cmd="mf:3">++</button></div>
+        <div class="row"><button data-cmd="zoom:-1">W</button>Power Zoom<button data-cmd="zoom:1">T</button></div>
+        <div id="params"></div>
+        <p>Серые параметры заблокированы камерой. Фокус по касанию зависит от режима Sony. Для MF выбери ручную фокусировку, для зума нужен совместимый объектив.</p>
+    </section>
+</dialog>
+<input id="picker" hidden type="file">
+<video id="video" playsinline hidden></video>
+</body></html>

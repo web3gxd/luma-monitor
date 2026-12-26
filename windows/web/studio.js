@@ -1,0 +1,474 @@
+'use strict';
+(()=>{
+const css=document.createElement('link');
+css.rel='stylesheet';css.href='studio.css';document.head.append(css);
+const panel=document.createElement('section');
+panel.id='studio';panel.hidden=true;
+panel.innerHTML=`
+<div id="pPhoto" hidden><div id="pSurface"><img id="pImage" alt=""><canvas id="pMask" hidden></canvas></div></div>
+<div class="bar top">
+ <div class="group">
+  <button id="pBack" title="Вернуться в видеомонитор">‹ Видео</button>
+  <div class="divider"></div>
+  <button id="pSony" title="Подключение Sony">Sony</button>
+  <button id="pDir" data-icon="folder"><span id="pFolderName">Выбрать папку</span></button>
+ </div>
+ <div class="group">
+  <button id="pLive" title="Вернуться к Live View (L)">LIVE</button>
+  <select id="pDelay" title="Просмотр нового кадра"><option value="0">Без показа</option><option value="3">3 с</option><option value="5">5 с</option><option value="10" selected>10 с</option><option value="15">15 с</option><option value="30">30 с</option><option value="-1">До смены</option></select>
+  <button id="pPlot" data-icon="panel" title="Скопы (H)"><span class="shrink">Скопы</span></button>
+  <button id="pClip" data-icon="limits" title="Мигание светов и теней (B)">CLIP</button>
+  <button id="pClean" data-icon="monitor" title="Чистый экран (Tab)"><span class="tiny">Clean</span></button>
+  <button id="pFull" data-icon="full" title="Полный экран (F)"></button>
+  <button id="pSetup" data-icon="tune" title="Съёмка и подсказки"></button>
+ </div>
+</div>
+<div id="pCaption"><b></b><span></span><i></i></div>
+<div class="bar bottom">
+ <div class="tools">
+  <div id="pScopes">
+   <small id="pHistTitle">RGB<span>0 — 255</span></small><canvas id="pHist" width="384" height="128"></canvas>
+   <small id="pWaveTitle">Waveform<span>Y</span></small><canvas id="pWave" width="384" height="128"></canvas>
+  </div>
+  <div class="group" id="pRate">
+   <button id="pPick" data-icon="flag" title="Выбрать (P)">P</button>
+   <button id="pReset" title="Снять флаг (U)">U</button>
+   <button id="pReject" title="Отклонить (X)">✕</button>
+   <div class="divider"></div><div id="pStars"></div>
+   <button id="pApply" title="Записать все оценки и флаги рядом с ARW (Ctrl+S)">XMP</button>
+  </div>
+  <div id="pStrip">
+   <button id="pPrev" title="Предыдущий (←)">‹</button><div class="roll"></div>
+   <button id="pNext" title="Следующий (→)">›</button>
+   <span id="pIndex"></span>
+   <select id="pFilter" title="Отбор"><option value="all">Все</option><option value="pick">Выбор</option><option value="none">Без флага</option><option value="reject">Брак</option><option value="best">★★★★+</option></select>
+  </div>
+ </div>
+ <div class="tools rightTools">
+  <div class="group" id="pZoom">
+   <button id="pFit" title="Вписать (0 на цифровой панели)">Вписать</button>
+   <button id="pMinus">−</button><span id="pStats"></span><button id="pPlus">+</button>
+   <button id="pOne" title="Пиксель в пиксель (Z)">1:1</button>
+  </div>
+  <div id="pCam" class="group">
+   <div id="pControls" class="row"></div>
+   <button id="pTune" data-icon="tune" title="Все параметры Sony">Sony</button>
+   <button id="pTake" title="Спуск (пробел)">Снять</button>
+  </div>
+ </div>
+</div>
+<div id="pNotice" hidden></div>
+<div id="pHelp" hidden>
+ <b>Съёмка на компьютер</b>
+ <p>На Sony выбери режим фото, RAW & JPEG и PC Remote по USB. В PC Remote укажи PC+Camera, RAW+J PC Save Img → RAW & JPEG и PC Save Image Size → Original.</p>
+ <p>Выбери папку и подключи Sony. Для просмотра папки другой программы подключать камеру здесь не нужно.</p>
+ <hr>
+ <label>Скопы<select id="pCharts"><option value="both">RGB + Waveform</option><option value="hist">RGB</option><option value="wave">Waveform</option></select></label>
+ <label>Мигание<select id="pLimits"><option value="0">0 / 255</option><option value="2">2% / 98%</option><option value="5">5% / 95%</option></select></label>
+ <label>После оценки перейти дальше<input id="pAdvance" type="checkbox"></label>
+ <label>Сохранять зум между кадрами<input id="pKeep" type="checkbox"></label>
+ <p>При увеличении, отборе и ручном просмотре таймер останавливается. L возвращает эфир. Колесо меняет масштаб, двойной клик переключает 1:1. Tab скрывает панели.</p>
+ <p>← → листают. P выбрать, X отклонить, U очистить флаг. 0–5 звёзд. Ctrl+S записывает XMP для ARW. Чужие XMP защищены. Применяй оценки перед выходом.</p>
+</div>`;
+document.body.append(panel);
+icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
+panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
+const roll=panel.querySelector('.roll'), img=$('pImage'),mask=$('pMask');
+let items=[],folder='',rev=0,selected=null,run=0,seq=0,liveTimer,tick,holdTimer,lastPlot=0;
+let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=false,clean=false,deadline=0;
+let errorTimer, objectUrl, review=false, loaded=false, pausedVideo=false;
+const edits=new Map();
+const key='photoPrefs';
+const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
+let prefs={charts:true,clip:false};
+try {Object.assign(prefs,JSON.parse(localStorage.getItem(key)||'{}'));}catch{}
+const remember=()=>localStorage.setItem(key,JSON.stringify(prefs));
+const showError=text=>{
+    clearTimeout(errorTimer);
+    $('pNotice').textContent=text;$('pNotice').hidden=!text;
+    if(text)errorTimer=setTimeout(()=>$('pNotice').hidden=true,6000);
+};
+const command=async cmd=>{
+    const r=await fetch('/photos?'+cmd,{headers});
+    if(!r.ok)throw Error('Проверь соединение с LUMA Monitor');
+    const data=await r.json();if(data.error)throw Error(data.error);
+    return data;
+};
+const image=async cmd=>{
+    const response=await fetch('/photos?'+cmd,{headers});
+    if(!response.ok)throw Error('Снимок недоступен');
+    return URL.createObjectURL(await response.blob());
+};
+const current=()=>items.find(i=>i.id===selected);
+const mark=i=>edits.get(i.id)||i;
+function filtered(){
+    const filter=$('pFilter').value;
+    if(filter==='all')return items;
+    return items.filter(i=>{
+        const m=mark(i);
+        return filter==='pick'?m.pick===1:filter==='none'?m.pick===0:filter==='reject'?m.pick===-1:m.rating>=4;
+    });
+}
+function caption(){
+    const shot=review&&current();
+    const [badge,text]=$('pCaption').children;
+    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
+    text.textContent=shot?shot.name+(loaded?'   '+img.naturalWidth+' × '+img.naturalHeight:'')+
+        (shot.rating<0?'   XMP защищён':''):!folder?'Выбери папку съёмки':!online?'Просмотр папки':status?.dest!==17?'Для передачи установи PC+Camera на Sony':'ZV-E10   ·   '+(status.battery>=0?status.battery+'%':'')+'   ·   '+status.photos+' кадров на SD';
+    pressed('pLive',!review);
+}
+function controls(){
+    $('pSony').textContent=online?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
+    $('pCam').hidden=!online;
+    $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||status?.rec===1||changing;
+    if(online&&status)for(const name of ['shutter','aperture','iso','wb','ev']){
+        const setting=status.settings[name],id='fast-'+name;
+        let select=$(id);
+        if(!setting){select?.parentNode.remove();continue;}
+        if(!select){
+            select=document.createElement('select');select.id=id;
+            const label=document.createElement('label');
+            label.append(labels[name],select);$('pControls').append(label);
+            select.onchange=async()=>{
+                try {await request('set:'+name+':'+select.value);}
+                catch(e){select.dataset.key='';showError(e.message);}
+                select.blur();
+            };
+        }
+        const data=JSON.stringify(setting);
+        if(document.activeElement===select||select.dataset.key===data)continue;
+        select.dataset.key=data;
+        select.replaceChildren();
+        for(const v of new Set([setting.value,...setting.choices]))select.add(new Option(format(name,v),v));
+        select.disabled=!setting.choices.length;
+    }
+    caption();
+}
+function renderRoll(){
+    const list=filtered(),pos=list.findIndex(i=>i.id===selected);
+    $('pStrip').hidden=!items.length;
+    $('pRate').hidden=!items.length;
+    $('pZoom').hidden=!review;
+    $('pIndex').textContent=(pos<0?'–':pos+1)+' / '+list.length;
+    $('pNext').disabled=!list.length||pos===list.length-1;
+    $('pPrev').disabled=!list.length||pos===0;
+    const n=online&&innerWidth<1400?5:7;
+    const start=Math.max(0,Math.min(list.length-n,(pos<0?list.length:pos)-Math.floor(n/2)));
+    const visible=list.slice(start,start+n);
+    for(const button of [...roll.children])if(!visible.some(i=>i.id===button.photoId)){
+        if(button.firstChild.src)URL.revokeObjectURL(button.firstChild.src);
+        button.remove();
+    }
+    for(const item of visible){
+        let button=[...roll.children].find(b=>b.photoId===item.id);
+        if(!button){
+            button=document.createElement('button');button.photoId=item.id;
+            const thumb=new Image();thumb.alt='';
+            button.append(thumb,document.createElement('i'));
+            button.title=item.name;
+            button.onclick=()=>openShot(item);
+            roll.append(button);
+            image('thumb:'+item.id).then(url=>{
+                if(!button.isConnected)URL.revokeObjectURL(url);
+                else thumb.src=url;
+            }).catch(()=>{});
+        }
+        const m=mark(item);
+        button.classList.toggle('active',review&&selected===item.id);
+        button.lastChild.textContent=(m.pick>0?'⚑ ':m.pick<0?'× ':'')+(m.rating>0?m.rating+'★':'')+(edits.has(item.id)?' •':'');
+        roll.append(button);
+    }
+    const active=current(),m=active&&mark(active);
+    for(const [id,p] of [['pPick',1],['pReset',0],['pReject',-1]]){
+        pressed(id,review&&m?.pick===p);
+        $(id).disabled=!review||!active||active.rating<0;
+    }
+    [...$('pStars').children].forEach((b,i)=>{
+        b.classList.toggle('on',review&&m?.rating>i);
+        b.disabled=$('pPick').disabled;
+    });
+    $('pApply').disabled=!edits.size||saving;
+    $('pApply').textContent=edits.size?'Записать XMP · '+edits.size:'XMP';
+    caption();
+}
+function move(step){
+    const list=filtered(),index=review?list.findIndex(i=>i.id===selected):-1;
+    const shot=list[index<0?(step<0?list.length-1:0):index+step];
+    if(shot)openShot(shot);
+}
+function edit(changes){
+    const shot=current();
+    if(!review||!shot||saving)return;
+    if(shot.rating<0)return showError('У снимка уже есть сторонний XMP');
+    stopTimer();
+    const m=mark(shot);
+    const list=filtered(),next=list[list.indexOf(shot)+1];
+    const value={rating:m.rating,pick:m.pick,...changes};
+    if(value.rating===shot.rating&&value.pick===shot.pick)edits.delete(shot.id);
+    else edits.set(shot.id,value);
+    renderRoll();
+    if(prefs.pAdvance&&next)openShot(next);
+}
+for(let n=1;n<=5;n++){
+    const b=document.createElement('button');b.textContent='★';b.title=n+' из 5';
+    b.onclick=()=>edit({rating:mark(current()).rating===n?0:n});$('pStars').append(b);
+}
+action('pPick',()=>edit({pick:1}));action('pReset',()=>edit({pick:0}));action('pReject',()=>edit({pick:-1}));
+action('pApply',async()=>{
+    if(saving||!edits.size)return;
+    saving=true;renderRoll();let count=0,err='';
+    try{
+        for(const [id,m] of edits){
+            try{
+                const r=await command('rate:'+id+':'+m.rating+':'+m.pick);
+                if(!r.ok)throw Error('Папка недоступна');
+                const shot=items.find(i=>i.id===id);
+                if(shot)Object.assign(shot,m);
+                edits.delete(id);count++;
+            }catch(e){err=e.message;}
+        }
+        if(err)showError('Записано '+count+' · '+err);else notify('XMP сохранены · '+count);
+    }finally{saving=false;renderRoll();}
+});
+function stopTimer(){clearTimeout(holdTimer);$('pCaption').getAnimations({subtree:true}).forEach(a=>a.cancel());}
+function autoReturn(){
+    stopTimer();
+    if(online&&review&&Number(prefs.pDelay)>0){
+        $('pCaption').lastChild.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],Number(prefs.pDelay)*1000);
+        holdTimer=setTimeout(live,Number(prefs.pDelay)*1000);
+    }
+}
+function live(){
+    stopTimer();seq++;
+    review=loaded=false;
+    $('pPhoto').hidden=true;img.removeAttribute('src');
+    if(objectUrl)URL.revokeObjectURL(objectUrl);
+    objectUrl=null;
+    mask.width=1;mask.height=1;
+    frameTime=performance.now();resumeFrames();
+    renderRoll();repaint(true);
+}
+async function openShot(shot,automatic=false){
+    if(!shot||!studio)return;
+    const token=++seq;
+    stopTimer();
+    try{
+        const url=await image('image:'+shot.id);
+        const preload=new Image();preload.src=url;
+        try{await preload.decode();}catch{URL.revokeObjectURL(url);throw Error('JPEG ещё не готов или повреждён');}
+        if(token!==seq||!studio){URL.revokeObjectURL(url);return;}
+        if(objectUrl)URL.revokeObjectURL(objectUrl);
+        const keep=review&&prefs.pKeep;
+        objectUrl=url;review=true;loaded=false;selected=shot.id;
+        img.src=url;
+        await img.decode();
+        if(token!==seq||!studio)return;
+        loaded=true;
+        $('pPhoto').hidden=false;
+        if(!keep){scale=1;tx=ty=0;}
+        position();renderRoll();redraw();
+        if(automatic)autoReturn();
+    }catch(e){if(token===seq)showError(e.message);}
+}
+function fit(){return Math.min(innerWidth/img.naturalWidth,innerHeight/img.naturalHeight);}
+function position(){
+    if(!loaded)return;
+    const w=img.naturalWidth*fit(),h=img.naturalHeight*fit();
+    const dx=Math.max(0,(w*scale-innerWidth)/2),dy=Math.max(0,(h*scale-innerHeight)/2);
+    tx=Math.min(dx,Math.max(-dx,tx));ty=Math.min(dy,Math.max(-dy,ty));
+    const s=$('pSurface').style;
+    s.width=w+'px';s.height=h+'px';
+    s.transform='translate('+(innerWidth/2+tx-w*scale/2)+'px,'+(innerHeight/2+ty-h*scale/2)+'px) scale('+scale+')';
+    $('pStats').textContent=Math.round(100*scale*fit()*devicePixelRatio)+'%';
+    $('pPhoto').classList.toggle('grab',scale>1);
+}
+function zoomAt(z,x=innerWidth/2,y=innerHeight/2){
+    if(!loaded)return;
+    stopTimer();
+    z=Math.min(20,Math.max(1,z));
+    tx=(x-innerWidth/2)*(1-z/scale)+tx*z/scale;
+    ty=(y-innerHeight/2)*(1-z/scale)+ty*z/scale;
+    scale=z;position();
+}
+function one(){return 1/(fit()*devicePixelRatio);}
+function toggleZoom(e){zoomAt(scale>1?1:one()>1?one():2,e?.clientX,e?.clientY);}
+const photo=$('pPhoto');
+photo.onwheel=e=>{e.preventDefault();zoomAt(scale*Math.exp(-e.deltaY*.002),e.clientX,e.clientY);};
+photo.ondblclick=toggleZoom;
+photo.onpointerdown=e=>{
+    if(scale<=1)return;
+    dragging={x:e.clientX-tx,y:e.clientY-ty};
+    photo.setPointerCapture(e.pointerId);
+};
+photo.onpointermove=e=>{if(dragging){tx=e.clientX-dragging.x;ty=e.clientY-dragging.y;position();}};
+photo.onlostpointercapture=()=>dragging=null;
+action('pFit',()=>zoomAt(1));action('pOne',()=>zoomAt(one()));
+action('pMinus',()=>zoomAt(scale/1.35));action('pPlus',()=>zoomAt(scale*1.35));
+action('pNext',()=>move(1));action('pPrev',()=>move(-1));
+action('pLive',live);
+$('pFilter').onchange=()=>{renderRoll();$('pFilter').blur();};
+function drawScopes(data){
+    if(prefs.pCharts!=='wave')scope($('pHist'),'rgb',data);
+    if(prefs.pCharts!=='hist')scope($('pWave'),'wave',data);
+}
+function meters(now,force){
+    if(review||clean||!prefs.charts||document.hidden||(!force&&now-lastPlot<budget.meter))return;
+    lastPlot=now;
+    if(gpu&&!force)gpu.meter(data=>{if(studio&&!review&&!clean&&prefs.charts)drawScopes(data);});
+    else drawScopes(measure(original,{},null));
+}
+function drawMask(){
+    mask.hidden=!prefs.clip;
+    if(!prefs.clip||!loaded)return;
+    // One bounded raster per still. Only opacity changes during the blink.
+    const ratio=Math.min(1,1920/Math.max(img.naturalWidth,img.naturalHeight));
+    mask.width=Math.max(1,Math.round(img.naturalWidth*ratio));
+    mask.height=Math.max(1,Math.round(img.naturalHeight*ratio));
+    const ctx=mask.getContext('2d',{willReadFrequently:true});
+    ctx.imageSmoothingEnabled=false;
+    ctx.drawImage(img,0,0,mask.width,mask.height);
+    const pixels=ctx.getImageData(0,0,mask.width,mask.height);
+    const data=pixels.data,limit=+prefs.pLimits*2.55;
+    for(let i=0;i<data.length;i+=4){
+        const y=.2126*data[i]+.7152*data[i+1]+.0722*data[i+2];
+        if(y>=254.999-limit){data[i]=255;data[i+1]=27;data[i+2]=36;}
+        else if(y<=limit){data[i]=0;data[i+1]=91;data[i+2]=255;}
+        else data[i+3]=0;
+    }
+    ctx.putImageData(pixels,0,0);
+}
+function redraw(){
+    pressed('pClip',prefs.clip);pressed('pPlot',prefs.charts);
+    $('pScopes').hidden=!prefs.charts;
+    $('pHist').hidden=$('pHistTitle').hidden=prefs.pCharts==='wave';
+    $('pWave').hidden=$('pWaveTitle').hidden=prefs.pCharts==='hist';
+    if(!review){repaint(true);return;}
+    if(!loaded||clean)return;
+    if(prefs.charts)drawScopes(measure(img,{},null));
+    drawMask();
+}
+for(const id of fields){
+    const elem=$(id),prop=elem.type==='checkbox'?'checked':'value';
+    if(id in prefs)elem[prop]=prefs[id];
+    prefs[id]=elem[prop];
+    elem.onchange=()=>{
+        prefs[id]=elem[prop];remember();elem.blur();
+        if(id==='pDelay')autoReturn();
+        if(id==='pCharts'||id==='pLimits')redraw();
+    };
+}
+function toggleClean(){
+    clean=!clean;panel.classList.toggle('pClean',clean);$('pHelp').hidden=true;
+    redraw();
+}
+action('pClean',toggleClean);
+panel.addEventListener('click',e=>{if(clean&&e.target!==$('pClean')&&!e.target.closest('button'))toggleClean();});
+action('pFull',()=>$('full').click());
+action('pSetup',()=>{$('pHelp').hidden=!$('pHelp').hidden;});
+action('pPlot',()=>{prefs.charts=!prefs.charts;remember();redraw();});
+action('pClip',()=>{prefs.clip=!prefs.clip;remember();redraw();});
+action('pSony',()=>$('source').click());
+action('pTune',()=>$('camera').click());
+action('pTake',async()=>{
+    if($('pTake').disabled)return;
+    changing=true;controls();
+    try{await request('photo');notify('Спуск · ожидаю файл Sony');}
+    finally{changing=false;controls();schedule(40);}
+});
+function schedule(delay){
+    clearTimeout(tick);
+    if(studio&&folder)tick=setTimeout(()=>sync(),delay);
+}
+async function sync(choose=false){
+    if(!studio||changing||saving||fetching){schedule(200);return;}
+    const session=run;
+    fetching=true;
+    let delay=online?400:800;
+    try{
+        const data=await command(choose?'choose':((online&&status?.dest===17?'pull:':'list:')+rev));
+        if(!studio||session!==run||!data.items)return;
+        const changed=folder!==data.folder;
+        const ids=new Set(items.map(i=>i.id));
+        if(choose&&data.folder&&data.folder===folder)ids.clear();
+        items=data.items;
+        if(changed){
+            folder=data.folder;
+            $('pFolderName').textContent=folder?folder.split(/[\\/]/).pop()||folder:'Выбрать папку';
+            $('pDir').title=folder;
+            selected=null;edits.clear();$('pFilter').value='all';
+            if(review)live();
+        }
+        rev=data.revision||0;
+        const fresh=items.filter(i=>!ids.has(i.id)).pop();
+        if(review&&!current())live();
+        if(data.saved){
+            delay=40;
+            if(data.saved.endsWith('.ARW')&&data.rawOnly)notify('ARW сохранён · ожидаю JPEG');
+        }else if(changed&&data.rawOnly)notify('ARW без JPEG · '+data.rawOnly+'. Для просмотра нужна пара.');
+        controls();renderRoll();
+        if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
+    }catch(e){showError(e.message);delay=2500;}
+    finally{fetching=false;if(session===run)schedule(delay);}
+}
+action('pDir',async()=>{
+    if(edits.size)return showError('Сначала сохрани оценки в XMP или отмени отбор');
+    if(changing||saving)return;
+    const session=run;
+    while(fetching&&session===run)await new Promise(r=>setTimeout(r,40));
+    if(session===run)await sync(true);
+});
+function closeStudio(){
+    if(saving||changing)return;
+    if(edits.size&&!confirm('Есть незаписанные пометки. Выйти без сохранения?'))return;
+    run++;clearTimeout(tick);stopTimer();seq++;
+    studio=null;panel.hidden=true;document.body.classList.remove('studio');
+    review=loaded=clean=false;panel.classList.remove('pClean');
+    if(objectUrl)URL.revokeObjectURL(objectUrl);
+    objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
+    edits.clear();items=[];selected=null;rev=0;folder='';renderRoll();
+    $('pFolderName').textContent='Выбрать папку';
+    command('end').catch(()=>{});
+    if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
+    if(pausedVideo)video.play().catch(()=>{});
+    frameTime=performance.now();resumeFrames();repaint(true);
+}
+action('pBack',closeStudio);
+window.addEventListener('beforeunload',event=>{
+    if(studio&&edits.size){event.preventDefault();event.returnValue='';}
+});
+window.addEventListener('resize',()=>{if(studio){position();renderRoll();}});
+document.addEventListener('keydown',e=>{
+    if(!studio||dialog.open||e.target.matches('select,input'))return;
+    if(e.ctrlKey||e.metaKey){
+        if(e.code==='KeyS'){e.preventDefault();$('pApply').click();}
+        return;
+    }
+    if(e.code==='Tab'){e.preventDefault();if(!e.repeat)toggleClean();return;}
+    if(e.code==='Escape'){
+        if(clean)toggleClean();
+        else if(!$('pHelp').hidden)$('pHelp').hidden=true;
+        else if(review)live();
+        return;
+    }
+    if(e.code==='ArrowLeft'||e.code==='ArrowRight'){
+        e.preventDefault();move(e.code==='ArrowLeft'?-1:1);return;
+    }
+    if(e.repeat||e.altKey)return;
+    const id={KeyP:'pPick',KeyX:'pReject',KeyU:'pReset',KeyH:'pPlot',KeyB:'pClip',KeyL:'pLive',KeyF:'pFull',Space:'pTake',Numpad0:'pFit'}[e.code];
+    if(id){e.preventDefault();$(id).click();}
+    else if(e.code==='KeyZ')toggleZoom();
+    else if(/^Digit[0-5]$/.test(e.code))edit({rating:+e.code.slice(-1)});
+});
+window.openStudio=()=>{
+    if(studio)return;
+    run++;
+    pausedVideo=source==='file'&&!video.paused;if(pausedVideo)video.pause();
+    if(frozen&&online)$('freeze').click();
+    studio={get review(){return review;},update:controls,meters,
+        look:()=>({limits:!clean&&prefs.clip&&performance.now()%1050<550,showWhite:true,showBlack:true,
+            black:+prefs.pLimits,white:100-prefs.pLimits,peakColor:opt.peakColor,sensitivity:opt.sensitivity})};
+    meterVersion++;panel.hidden=false;document.body.classList.add('studio');
+    $('pHelp').hidden=true;$('pNotice').hidden=true;
+    renderRoll();controls();redraw();sync();
+};
+})();

@@ -1,0 +1,32 @@
+[CmdletBinding()]
+param([string]$Bind, [switch]$JavaOnly)
+
+$ErrorActionPreference = 'Stop'
+Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
+try {
+    if (!(Test-Path -LiteralPath 'build/native/lumawia.dll')) { throw 'Run ./build.ps1 first' }
+    $classes = New-Item -ItemType Directory -Force -Path 'build/tests'
+    $sources = Get-ChildItem -LiteralPath 'shared', 'windows/dev', 'windows/tests', 'tests/dev', 'android/tests' -Filter '*.java' -File -Recurse
+    & javac.exe --release 17 -encoding UTF-8 -d $classes.FullName $sources.FullName 'android/src/main/java/dev/luma/monitor/UsbPtp.java'
+    if ($LASTEXITCODE) { throw 'javac failed' }
+    foreach ($test in ($sources | Where-Object Name -Like '*Test.java')) {
+        Write-Host $test.BaseName
+        & java.exe -ea "-Djava.library.path=$PWD/build/native" -cp $classes.FullName "dev.luma.monitor.$($test.BaseName)"
+        if ($LASTEXITCODE) { throw "$test failed" }
+    }
+    if ($JavaOnly) { return }
+    foreach ($test in 'web_smoke', 'mobile_smoke') {
+        & python -B "tests/$test.py"
+        if ($LASTEXITCODE) { throw "$test failed" }
+    }
+    if ($Bind) {
+        foreach ($test in 'desktop_smoke', 'photo_smoke') {
+            & python -B "tests/$test.py" --bind $Bind
+            if ($LASTEXITCODE) { throw "$test failed" }
+        }
+    } else {
+        Write-Host 'Skipped desktop/photo integration. Supply -Bind to exercise PTP/IP.'
+    }
+} finally {
+    Pop-Location
+}

@@ -1,0 +1,97 @@
+package dev.luma.monitor;
+
+import java.io.Closeable;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+
+public interface Transport extends Closeable {
+    byte[] call(int op, byte[] out, int... params) throws IOException;
+    default boolean managesSession() { return false; }
+
+    final class PtpError extends IOException {
+        public final int code;
+        public PtpError(int code) {
+            super(String.format("Ответ Sony 0x%04X", code));
+            this.code = code;
+        }
+    }
+
+    default byte[] frame() throws IOException {
+        byte[] data = call(0x1009, null, 0xFFFFC002);
+        if (data.length >= 5 && data[0] == -1 && data[1] == -40 && data[2] == -1 &&
+                data[data.length - 2] == -1 && data[data.length - 1] == -39) return data;
+        if (data.length >= 13) {
+            ByteBuffer header = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+            int offset = header.getInt(), length = header.getInt();
+            if (offset >= 8 && length >= 5 && offset <= data.length - length &&
+                    data[offset] == -1 && data[offset+1] == -40 && data[offset+2] == -1 &&
+                    data[offset+length-2] == -1 && data[offset+length-1] == -39)
+                return Arrays.copyOfRange(data, offset, offset + length);
+        }
+        for (int i = 0; i + 2 < data.length; i++) {
+            if (data[i] != -1 || data[i + 1] != -40 || data[i + 2] != -1) continue;
+            for (int j = i + 3; j < data.length; j++) {
+                if (data[j - 1] == -1 && data[j] == -39)
+                    return Arrays.copyOfRange(data, i, j + 1);
+            }
+            break;
+        }
+        return null;
+    }
+}
+
+interface PreviewSource {
+    InputStream frameStream() throws IOException;
+}
+
+/** WebView owns each response until close. Only one idle array is retained per camera. */
+final class PreviewBuffer {
+    private static final byte[] CLOSED = new byte[0];
+    private byte[] idle;
+
+    synchronized byte[] borrow(int length) {
+        byte[] array = idle;
+        idle = null;
+        if (array != null && array.length >= length) return array;
+        return new byte[(length + 16383) & ~16383];
+    }
+
+    synchronized void recycle(byte[] array) {
+        if (array.length <= 1024 * 1024 && (idle == null || array.length > idle.length)) idle = array;
+    }
+
+    InputStream open(byte[] array, int offset, int length) {
+        return new ByteArrayInputStream(array, offset, length) {
+            @Override public synchronized void close() {
+                if (buf == CLOSED) return;
+                byte[] released = buf;
+                buf = CLOSED;
+                pos = mark = count = 0;
+                recycle(released);
+            }
+        };
+    }
+
+    InputStream jpeg(byte[] data, int size) {
+        int start = 0, end = size;
+        if (size >= 13) {
+            ByteBuffer header = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+            int offset = header.getInt(), length = header.getInt();
+            if (offset >= 8 && offset <= size - 5 && data[offset] == -1 && data[offset+1] == -40) {
+                start = offset;
+                if (length >= 5 && length <= size - start &&
+                        data[start+length-2] == -1 && data[start+length-1] == -39)
+                    end = start + length;
+            }
+        }
+        while (start + 4 < end && (data[start] != -1 || data[start+1] != -40 || data[start+2] != -1)) start++;
+        while (start + 4 < end && (data[end-2] != -1 || data[end-1] != -39)) end--;
+        if (start + 4 < end) return open(data, start, end - start);
+        recycle(data);
+        return null;
+    }
+}
