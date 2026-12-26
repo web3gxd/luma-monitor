@@ -27,11 +27,14 @@ class StudioCamera(mock_sony.Camera):
         super().__init__()
         self.pending = []
 
+    def capture(self):
+        photo = JPEG if self.values[0xD249] == 742 else PLAIN
+        return [('DSC01234.ARW', RAW), ('DSC01234.JPG', photo)]
+
     def call(self, op, key, payload, frame):
         if op == 0x9207 and key == 0xd2c2 and payload == b'\2\0':
             StudioCamera.shutter_count += 1
-            photo = JPEG if self.values[0xD249]==742 else PLAIN
-            self.pending.extend([('DSC01234.ARW', RAW), ('DSC01234.JPG', photo)])
+            self.pending.extend(self.capture())
         self.values[0xD215] = 0x8000 + len(self.pending)
         if key == 0xffffc001 and self.pending:
             name, data = self.pending[0]
