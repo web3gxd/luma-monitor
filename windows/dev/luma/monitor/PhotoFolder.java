@@ -188,19 +188,26 @@ final class PhotoFolder implements AutoCloseable {
             "xmp:CreatorTool=\"LUMA Monitor\" xmp:Rating=\""+rating.stars+"\"/>\n</rdf:RDF>\n</x:xmpmeta>\n";
     }
 
+    // Recognize only our exact sidecars. Other editors may have added metadata.
+    private static final Rating FOREIGN = new Rating(-1,0);
+    private static final Map<String,Rating> OWN_XMP = new HashMap<>();
+    static {
+        for (int stars=0; stars<=5; stars++) for (int pick=-1; pick<=1; pick++) {
+            Rating mark = new Rating(stars, pick);
+            OWN_XMP.put(xmp(mark), mark);
+        }
+    }
+
     private static Rating readRating(Shot s) {
         Path file=sidecar(s);
-        if (!Files.exists(file,LinkOption.NOFOLLOW_LINKS)) return UNRATED;
         try {
-            if (Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) && Files.size(file)<1024) {
-                String text=Files.readString(file);
-                for(int i=0;i<=5;i++) for(int f=-1;f<=1;f++) {
-                    Rating r=new Rating(i,f);
-                    if (text.equals(xmp(r))) return r;
-                }
-            }
+            var info=Files.readAttributes(file,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            if (info.isRegularFile() && info.size()<1024)
+                return OWN_XMP.getOrDefault(Files.readString(file), FOREIGN);
+        } catch (NoSuchFileException missing) {
+            return UNRATED;
         } catch (IOException ignored) {}
-        return new Rating(-1,0);
+        return FOREIGN;
     }
 
     private String rate(String cmd) throws IOException {

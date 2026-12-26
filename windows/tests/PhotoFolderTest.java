@@ -187,6 +187,36 @@ public final class PhotoFolderTest {
         assert Arrays.equals(Files.readAllBytes(root.resolve("LARGE.JPG")), JPEG);
     }
 
+    private static void flags(Path root, PhotoFolder folder, Monitor app) throws Exception {
+        folder.close();
+        for (int i=0; i<18; i++) {
+            Files.write(root.resolve("Frame"+i+".JPG"), JPEG);
+            Files.write(root.resolve("Frame"+i+".ARW"), RAW);
+        }
+        folder.open(root);
+        for (int i=0; i<18; i++)
+            folder.command("rate:"+(i+1)+":"+(i/3)+":"+(i%3-1), app);
+        String marked=folder.command("list:0", app);
+        folder.close();
+        folder.open(root);
+        String restored=folder.command("list:0", app);
+        for (int i=0; i<18; i++) {
+            String name="\"name\":\"Frame"+i+".JPG\"";
+            int from=marked.indexOf(name);
+            assert restored.contains(marked.substring(from,marked.indexOf('}',from)));
+            String marker="\"rating\":"+(i/3)+",\"pick\":"+(i%3-1)+",";
+            assert restored.split(marker,-1).length==2 : marker;
+        }
+        folder.close();
+        Path edited=root.resolve("Frame0.xmp");
+        Files.writeString(edited, Files.readString(edited)+"\n");
+        Files.write(root.resolve("Frame1.xmp"),new byte[]{-1,-1});
+        Files.write(root.resolve("Frame2.xmp"),new byte[1200]);
+        folder.open(root);
+        String guarded=folder.command("list:0",app);
+        assert guarded.split("\"rating\":-1",-1).length==4;
+    }
+
     private static void catalogue(Path root, PhotoFolder folder, Monitor app) throws Exception {
         assert PhotoFolder.quote("A\\B \"Кадр\"\n\t").equals("\"A\\\\B \\\"Кадр\\\"  \"");
         folder.close();
@@ -212,7 +242,7 @@ public final class PhotoFolderTest {
 
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "remap", "rescan"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "flags", "remap", "rescan"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -227,6 +257,7 @@ public final class PhotoFolderTest {
                     case "reopen" -> reopen(root, folder, app, camera);
                     case "unnamed" -> unnamed(root, folder, app, camera);
                     case "largeRaw" -> largeRaw(root, folder, app, camera);
+                    case "flags" -> flags(root, folder, app);
                     case "catalogue" -> catalogue(root, folder, app);
                     case "remap" -> remap(root, folder, app, camera);
                     case "rescan" -> rescan(root, folder, app, camera);
