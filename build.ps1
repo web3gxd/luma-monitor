@@ -33,12 +33,14 @@ $bundle = (New-Item -ItemType Directory -Path "$stage\input").FullName
 
 & "$PSScriptRoot\windows\build-wia.ps1" -Jdk $jdk
 Copy-Item -LiteralPath "$build\native\lumawia.dll" -Destination $bundle
+& "$PSScriptRoot\native\build.ps1" -WindowsOnly:$WindowsOnly
+Copy-Item -LiteralPath "$build\native\luma_core.dll" -Destination $bundle
 $sources = Get-ChildItem -LiteralPath "$PSScriptRoot\shared", "$PSScriptRoot\windows\dev" -Recurse -File -Filter '*.java'
 & "$jdk\bin\javac.exe" --release 17 -encoding UTF-8 -d $classes $sources.FullName
 if ($LASTEXITCODE) { throw "javac failed ($LASTEXITCODE)" }
 & "$jdk\bin\jar.exe" --create --file "$bundle\monitor.jar" -C $classes . -C $PSScriptRoot web -C "$PSScriptRoot\windows" web
 if ($LASTEXITCODE) { throw "jar failed ($LASTEXITCODE)" }
-& "$jdk\bin\jpackage.exe" --type app-image --dest $stage --name $name --app-version 0.5 `
+& "$jdk\bin\jpackage.exe" --type app-image --dest $stage --name $name --app-version 0.6.0 `
     --input $bundle --java-options '-Xms24m' --main-jar monitor.jar --main-class dev.luma.monitor.Desktop `
     --add-modules 'java.base,java.desktop,java.prefs,jdk.httpserver'
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$stage\$name\$name.exe")) {
@@ -49,7 +51,7 @@ if (!$WindowsOnly) {
     $savedHome = $env:JAVA_HOME
     try {
         $env:JAVA_HOME = $jdk
-        & "$PSScriptRoot\gradlew.bat" -p "$PSScriptRoot\android" assembleRelease lintDebug
+        & "$PSScriptRoot\gradlew.bat" --max-workers=2 -p "$PSScriptRoot\android" -PlumaNative=true assembleRelease lintDebug
         if ($LASTEXITCODE) { throw "Gradle failed ($LASTEXITCODE)" }
     } finally {
         $env:JAVA_HOME = $savedHome

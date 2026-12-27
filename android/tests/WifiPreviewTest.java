@@ -148,15 +148,24 @@ public final class WifiPreviewTest {
                 ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
                 long id = Thread.currentThread().getId(), start = 0;
                 byte[] scratch = new byte[SIZE];
+                long[] samples = new long[COUNT];
                 for (int i = 0; i < COUNT + 100; i++) {
                     if (i == 100) start = bean.getThreadAllocatedBytes(id);
+                    long before = System.nanoTime();
                     try (InputStream jpeg = next(wifi)) {
                         if (jpeg.readNBytes(scratch, 0, SIZE) != SIZE || jpeg.read() != -1
                                 || scratch[1] != -40 || scratch[SIZE-1] != -39) throw new AssertionError();
                     }
+                    if (i >= 100) samples[i - 100] = System.nanoTime() - before;
                 }
                 long allocated = bean.getThreadAllocatedBytes(id) - start;
-                System.out.printf("PTP/IP fallback: %.1f bytes/frame%n", allocated / (double) COUNT);
+                java.util.Arrays.sort(samples);
+                System.out.printf(java.util.Locale.ROOT,
+                        "PTP/IP %s: %.1f Java bytes/frame, median %.1f us, p95 %.1f us%n",
+                        NativeCore.useTransport() ? "Rust" : "Java", allocated / (double) COUNT,
+                        samples[COUNT / 2] / 1000., samples[COUNT * 95 / 100] / 1000.);
+                if (Boolean.getBoolean("luma.requireNative") && !NativeCore.useTransport())
+                    throw new AssertionError("Native transport missing");
             }
             task.get();
         }

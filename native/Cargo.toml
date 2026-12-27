@@ -1,0 +1,18 @@
+[package]
+name = "luma-core"
+version = "0.6.0-dev"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytemuck = "1"
+jni = { version = "0.22.5", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+codegen-units = 1

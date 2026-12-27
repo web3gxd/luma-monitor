@@ -47,3 +47,5 @@ __pycache__/
 !web/teton.jpg
 !docs/android.jpg
 !docs/windows.jpg
+/native/target/
+/native/gpu/target/

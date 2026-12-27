@@ -44,7 +44,7 @@ def check(release, windows_only):
         expected = {p.relative_to(release).as_posix(): p for p in app.rglob("*") if p.is_file()}
         members = [i.filename for i in portable.infolist() if not i.is_dir()]
         assert sorted(members) == sorted(expected), "Wrong ZIP layout or stale files"
-        for name in ("LUMA Monitor.exe", "app/monitor.jar", "app/lumawia.dll", "runtime/bin/server/jvm.dll"):
+        for name in ("LUMA Monitor.exe", "app/monitor.jar", "app/lumawia.dll", "app/luma_core.dll", "runtime/bin/server/jvm.dll"):
             assert f"{NAME}/{name}" in expected, name
         plugin = "LUMA Selection.lrplugin"
         for name in ("Info.lua", "Import.lua"):
@@ -62,6 +62,8 @@ def check(release, windows_only):
         android_identity(path, version, code)
         with ZipFile(path) as apk:
             assert apk.testzip() is None
+            assert [n for n in apk.namelist() if n.endswith(".so")] == ["lib/arm64-v8a/libluma_core.so"]
+            assert apk.read("lib/arm64-v8a/libluma_core.so")[:4] == b"\x7fELF"
             assert not any(n in apk.namelist() for n in ("assets/studio.js", "assets/studio.css"))
             for file in (ROOT / "web").iterdir():
                 assert apk.read("assets/" + file.name) == file.read_bytes(), file

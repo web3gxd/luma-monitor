@@ -14,13 +14,18 @@ android {
         applicationId = "dev.luma.monitor"
         minSdk = 28
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5"
+        versionCode = 6
+        versionName = "0.6.0"
     }
 
     sourceSets["main"].apply {
         java.srcDir("../shared")
         assets.srcDir("../web")
+        if (providers.gradleProperty("lumaNative").orNull == "true") {
+            val core = file("../build/native/jniLibs")
+            require(core.resolve("arm64-v8a/libluma_core.so").isFile) { "Run native/build.ps1 first" }
+            jniLibs.srcDir(core)
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -29,7 +29,7 @@ JAVA = Path("android/src/main/java/dev/luma/monitor")
 ADB = Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb"
 
 
-def build(work, usb, recovery):
+def build(work, usb, recovery, native=False):
     # Keep CDP, the simulated USB endpoint and localhost out of shipping sources.
     for folder in ("android/src/main", "shared", "web"):
         shutil.copytree(ROOT / folder, work / folder)
@@ -53,6 +53,7 @@ def build(work, usb, recovery):
     replace(JAVA / "MainActivity.java", "web.loadUrl(LocalPage.HOME);",
             "WebView.setWebContentsDebuggingEnabled(true); web.loadUrl(LocalPage.HOME);")
     replace(JAVA / "AndroidBridge.java", "private boolean written;", """private boolean written;
+        @JavascriptInterface public boolean rust() { return NativeCore.useTransport(); }
         @JavascriptInterface public double observedRate() {
             return activity.getWindowManager().getDefaultDisplay().getRefreshRate();
         }
@@ -88,7 +89,13 @@ def build(work, usb, recovery):
             }
             T jpeg = capture.read(replay);""".replace("BARE", str(usb == "jpeg").lower()))
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    subprocess.run([wrapper, "--max-workers=2", "-p", work / "android", "assembleRelease"], cwd=ROOT, check=True)
+    flags = []
+    if native:
+        libs = Path("build/native/jniLibs")
+        shutil.copytree(ROOT / libs, work / libs)
+        flags.append("-PlumaNative=true")
+    subprocess.run([wrapper, "--max-workers=2", "-p", work / "android", *flags, "assembleRelease"],
+                   cwd=ROOT, check=True)
     return work / "android/build/outputs/apk/release/android-release.apk"
 
 
@@ -405,6 +412,7 @@ class Pixel:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="Include the prebuilt ARM64 core and require JNI")
     parser.add_argument("--serial", required=True, help="Explicit ADB target. Leave the test phone on its launcher.")
     parser.add_argument("--usb-replay", nargs="?", const="sony", choices=("sony", "jpeg"),
                         help="Replay USB packets with the Sony envelope (default) or bare JPEG")
@@ -429,8 +437,9 @@ if __name__ == "__main__":
     (ROOT / "build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/"build", prefix="pixel-") as directory, ExitStack() as cleanup:
         work = Path(directory)
-        apk = build(work, args.usb_replay, args.recovery)
+        apk = build(work, args.usb_replay, args.recovery, args.native)
         phone.attach(apk, start_fixture(cleanup), cleanup)
+        assert phone.js("Android.rust()") is args.native, "Unexpected PTP/IP backend"
         if args.cadence:
             phone.cadence(args.seconds, work)
             raise SystemExit(0)

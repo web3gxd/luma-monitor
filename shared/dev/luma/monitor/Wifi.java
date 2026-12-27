@@ -33,6 +33,8 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     private static final byte[] EMPTY = new byte[0];
     private final ByteBuffer header = bytes(32);
     private final String host;
+    private final long nativeHandle;
+    private final int[] status = new int[1];
     private static final int TIMEOUT = 5000;
     private final Replies replies;
     private final DataInputStream input;
@@ -120,6 +122,15 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
 
     Wifi(InetSocketAddress camera, UUID guid) throws IOException {
         host = camera.getAddress().getHostAddress();
+        if (NativeCore.useTransport()) {
+            // Once pairing starts a failure belongs to this session. Never replay it in Java.
+            replies = null;
+            input = null;
+            nativeHandle = NativeCore.open(host, camera.getPort(),
+                    guid.getMostSignificantBits(), guid.getLeastSignificantBits());
+            return;
+        }
+        nativeHandle = 0;
         try {
             command.connect(camera, 3500);
             command.setTcpNoDelay(true);
@@ -197,6 +208,13 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
 
     private byte[] exchange(int op, byte[] out, int[] params, boolean pooled, int photoBytes) throws IOException {
         if (params.length > 5 || (out != null && out.length > LIMIT)) throw new IOException("Параметры PTP/IP");
+        if (nativeHandle != 0) {
+            byte[] data = NativeCore.exchange(nativeHandle, op, out, params, photoBytes,
+                    reader != null && (pooled || op == 0x9209) ? 1 : 0, pooled ? pool.borrow(0) : null, status);
+            if (status[0] < 0) throw new PtpError(-1 - status[0]);
+            received = status[0];
+            return data;
+        }
         int limit = photoBytes > 0 ? photoBytes : LIMIT;
         if (op == 0x1002 || op == 0x9210) sequence = 0;
         // One short grace period for preview/status only, never re-send a camera operation.
@@ -272,6 +290,10 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         }
     }
 
+    private boolean closed() {
+        return nativeHandle != 0 ? NativeCore.closed(nativeHandle) != 0 : command.isClosed();
+    }
+
     private final class Preview {
         final AtomicReference<Jpeg> latest = new AtomicReference<>();
         volatile HttpURLConnection http;
@@ -280,7 +302,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         private HttpURLConnection get(String url) throws IOException {
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
             http = conn;
-            if (paused || reader != this || command.isClosed()) throw new IOException("Соединение закрыто");
+            if (paused || reader != this || closed()) throw new IOException("Соединение закрыто");
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
             conn.setConnectTimeout(1500);
@@ -314,7 +336,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
                 }
                 String url = preview != null ? preview : "http://" + host + ":60152/liveviewstream";
                 try (DataInputStream stream = new DataInputStream(new BufferedInputStream(get(url).getInputStream()))) {
-                    while (!paused && reader == this && !command.isClosed()) {
+                    while (!paused && reader == this && !closed()) {
                         Jpeg dropped = latest.getAndSet(readFrame(stream, pool));
                         if (dropped != null) pool.recycle(dropped.data);
                     }
@@ -363,7 +385,10 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
 
     private InputStream objectFrame() throws IOException {
         byte[] data = exchange(0x1009, null, new int[]{0xFFFFC002}, true, 0);
-        return pool.jpeg(data, received);
+        if (nativeHandle == 0) return pool.jpeg(data, received);
+        if (received > 0) return pool.open(data, 0, received);
+        pool.recycle(data);
+        return null;
     }
 
     @Override public synchronized byte[] frame() throws IOException {
@@ -376,7 +401,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     }
 
     @Override public synchronized InputStream frameStream() throws IOException {
-        if (command.isClosed()) throw new IOException("Соединение с Sony закрыто");
+        if (closed()) throw new IOException("Соединение с Sony закрыто");
         Preview active = reader;
         if (active == null) {
             active = new Preview();
@@ -403,6 +428,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     }
 
     @Override public void close() {
+        if (nativeHandle != 0) NativeCore.close(nativeHandle);
         try { command.close(); } catch (IOException ignored) { }
         try { events.close(); } catch (IOException ignored) { }
         pausePreview();
