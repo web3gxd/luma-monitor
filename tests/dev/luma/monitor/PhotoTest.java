@@ -40,7 +40,7 @@ public final class PhotoTest {
                 .putShort((short) 0).putShort((short) value).put((byte) 0);
     }
 
-    static final class Camera implements Transport, Monitor.PhotoReader {
+    static class Camera implements Transport, Monitor.PhotoReader {
         final ArrayDeque<Monitor.PhotoFile> queue = new ArrayDeque<>();
         final List<Integer> buttons = new ArrayList<>();
         int dest = 0x11, state = 0, infoCount, fileCount, error, reportedSize, expectedSize;
@@ -76,18 +76,18 @@ public final class PhotoTest {
                     infoCount++;
                     if (error != 0) throw new PtpError(error);
                     Monitor.PhotoFile first = queue.getFirst();
-                    b.putShort(4, (short) (first.bytes() == RAW ? 0xb101 : 0x3801));
-                    b.putInt(8, reportedSize != 0 ? reportedSize : first.bytes().length);
+                    b.putShort(4, (short) (first.bytes().array() == RAW ? 0xb101 : 0x3801));
+                    b.putInt(8, reportedSize != 0 ? reportedSize : first.bytes().remaining());
                     b.position(52);
                     if (brokenName) b.put((byte) 250);
                     else string(b, first.name());
                     break;
                 case 0x1009:
                     check(params.length == 1 && params[0] == 0xFFFFC001 && out == null);
-                    check(expectedSize == (reportedSize != 0 ? reportedSize : queue.getFirst().bytes().length));
+                    check(expectedSize == (reportedSize != 0 ? reportedSize : queue.getFirst().bytes().remaining()));
                     expectedSize = 0;
                     fileCount++;
-                    byte[] data = queue.removeFirst().bytes();
+                    byte[] data = queue.removeFirst().bytes().array();
                     state = 0x8000 + queue.size();
                     return data;
                 default: throw new AssertionError("Unexpected operation " + op);
@@ -95,7 +95,7 @@ public final class PhotoTest {
             return Arrays.copyOf(b.array(), b.position());
         }
 
-        @Override public byte[] readPhoto(int size) throws IOException {
+        @Override public Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {
             expectedSize = size;
             byte[] data = call(0x1009, null, Monitor.PHOTO_HANDLE);
             if (consumed != null) {
@@ -103,7 +103,7 @@ public final class PhotoTest {
                 try { check(release.await(5, TimeUnit.SECONDS)); }
                 catch (InterruptedException e) { throw new IOException(e); }
             }
-            return data;
+            return new Monitor.PhotoFile(name, data, connection);
         }
 
         @Override public void close() { check(owner == Thread.currentThread()); }
@@ -119,7 +119,7 @@ public final class PhotoTest {
             check(monitor.command("usb").contains("\"online\":true"));
             FutureTask<Boolean> pull = new FutureTask<>(() -> {
                 Monitor.PhotoFile file = monitor.takePhotoFile();
-                return file.bytes() == JPEG && Thread.currentThread().isInterrupted();
+                return file.bytes().array() == JPEG && Thread.currentThread().isInterrupted();
             });
             Thread client = new Thread(pull);
             client.start();
@@ -166,7 +166,7 @@ public final class PhotoTest {
             check(camera.fileCount == 0);
             for (Monitor.PhotoFile file : List.copyOf(camera.queue)) {
                 Monitor.PhotoFile result = monitor.takePhotoFile();
-                check(file.name().equals(result.name()) && Arrays.equals(file.bytes(), result.bytes()));
+                check(file.name().equals(result.name()) && file.bytes().equals(result.bytes()));
             }
             check(camera.fileCount == 2 && monitor.takePhotoFile() == null);
             camera.queue.add(new Monitor.PhotoFile("DSC00124.JPG", JPEG, 0));
@@ -227,8 +227,10 @@ public final class PhotoTest {
             FutureTask<Void> simulation = new FutureTask<>(() -> { simulate(server); return null; });
             new Thread(simulation).start();
             try (Wifi wifi = new Wifi(new InetSocketAddress(local, server.getLocalPort()), UUID.randomUUID())) {
-                check(Arrays.equals(wifi.readPhoto(RAW.length), RAW));
-                try { wifi.readPhoto(JPEG.length); throw new AssertionError(); } catch (IOException expected) { }
+                try (Monitor.PhotoFile file = wifi.readPhoto("frame.ARW", RAW.length, 7)) {
+                    check(file.bytes().equals(ByteBuffer.wrap(RAW)) && file.connection()==7);
+                }
+                try { wifi.readPhoto("frame.JPG", JPEG.length, 7); throw new AssertionError(); } catch (IOException expected) { }
             } finally {
                 simulation.get(6, TimeUnit.SECONDS);
             }

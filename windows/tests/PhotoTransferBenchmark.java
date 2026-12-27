@@ -65,12 +65,14 @@ public final class PhotoTransferBenchmark {
             new Thread(task).start();
             try (Wifi wifi = new Wifi(new InetSocketAddress(loop, ptp.getLocalPort()), UUID.randomUUID())) {
                 long start = System.nanoTime();
-                byte[] data = wifi.readPhoto(size);
-                long elapsed = System.nanoTime() - start;
-                if (data.length != size) throw new AssertionError("Unexpected length");
-                for (int i = 0; i < size; i++)
-                    if (data[i] != sample(i)) throw new AssertionError("Corruption at " + i);
-                System.out.println("bytes=" + data.length + " us=" + elapsed / 1000 + " native=" + NativeCore.useTransport());
+                try (Monitor.PhotoFile photo = wifi.readPhoto("TEST.ARW",size,1)) {
+                    long elapsed = System.nanoTime() - start;
+                    ByteBuffer data = photo.bytes();
+                    if (data.remaining() != size) throw new AssertionError("Unexpected length");
+                    for (int i = 0; i < size; i++)
+                        if (data.get(i) != sample(i)) throw new AssertionError("Corruption at " + i);
+                    System.out.println("bytes=" + size + " us=" + elapsed / 1000 + " native=" + NativeCore.useTransport());
+                }
             }
             task.get();
         }

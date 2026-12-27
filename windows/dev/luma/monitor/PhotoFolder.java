@@ -3,6 +3,7 @@ package dev.luma.monitor;
 import com.sun.net.httpserver.HttpExchange;
 import java.awt.EventQueue;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -449,10 +450,12 @@ final class PhotoFolder implements AutoCloseable {
     // Publish only complete files. Never overwrite another session, even on repeated camera numbers.
     private Path saveWaiting() throws IOException {
         Monitor.PhotoFile photo = waiting;
-        byte[] b = photo.bytes();
-        boolean jpeg = b.length>4 && b[0]==-1 && b[1]==-40 && b[2]==-1;
-        boolean raw = b.length>8 && b[0]==73 && b[1]==73 && b[2]==42 && b[3]==0;
+        // Never advance the owner's position: a failed disk write must restart at byte zero.
+        ByteBuffer b=photo.bytes().slice();
+        boolean jpeg = b.remaining()>4 && b.get(0)==-1 && b.get(1)==-40 && b.get(2)==-1;
+        boolean raw = b.remaining()>8 && b.get(0)==73 && b.get(1)==73 && b.get(2)==42 && b.get(3)==0;
         if (!jpeg && !raw) {
+            photo.close();
             waiting = null;
             last = null;
             throw new IOException("Файл Sony пропущен. Проверь оригинал на карте и формат RAW + JPEG");
@@ -499,14 +502,17 @@ final class PhotoFolder implements AutoCloseable {
         Path dest = folder.resolve(base+ext);
         Path temp = Files.createTempFile(folder,".luma-",".part");
         try {
-            // Larger writes reduce Windows I/O calls without another full RAW-sized buffer.
-            int block = 1024 * 1024;
-            try (var out = Files.newOutputStream(temp)) {
-                for (int pos=0; pos<b.length; pos+=block)
-                    out.write(b,pos,Math.min(block,b.length-pos));
+            // 1 MiB writes keep WIA direct and bound the temporary copy for heap buffers.
+            int end=b.limit();
+            try (var out=Files.newByteChannel(temp,StandardOpenOption.WRITE)) {
+                while (b.position()<end) {
+                    b.limit(Math.min(end,b.position()+1024*1024));
+                    if (out.write(b)<=0) throw new IOException("Не удалось записать снимок");
+                }
             }
             requireRoot(folder,owner);
             Files.move(temp,dest);
+            photo.close();
             waiting = null;
             last = null;
         } finally { Files.deleteIfExists(temp); }

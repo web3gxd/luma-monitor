@@ -20,9 +20,15 @@ public final class Monitor implements Closeable {
 
     static final int PHOTO_HANDLE = 0xFFFFC001;
     static final int MAX_PHOTO_BYTES = 64 * 1024 * 1024;
-    record PhotoFile(String name, byte[] bytes, long connection) { }
+    // A file belongs to the folder writer until it has been published, even across a disk retry.
+    record PhotoFile(String name, ByteBuffer bytes, long connection, Runnable release) implements AutoCloseable {
+        PhotoFile(String name, byte[] bytes, long connection) {
+            this(name, ByteBuffer.wrap(bytes), connection, null);
+        }
+        @Override public void close() { if (release!=null) release.run(); }
+    }
     interface PhotoReader {
-        byte[] readPhoto(int size) throws IOException;
+        PhotoFile readPhoto(String name, int size, long connection) throws IOException;
     }
 
     private final Usb usb;
@@ -290,10 +296,13 @@ public final class Monitor implements Closeable {
             info.position(52);
             if ((info.get(52) & 255) * 2 > info.remaining() - 1) throw new IOException("Неполное имя снимка Sony");
             String name = Properties.string(info);
-            byte[] data = device instanceof PhotoReader reader ? reader.readPhoto(size)
-                    : device.call(0x1009, null, PHOTO_HANDLE);
-            if (data.length != size) throw new IOException("Размер снимка не совпал с описанием Sony");
-            return new PhotoFile(name, data, connection);
+            PhotoFile photo = device instanceof PhotoReader reader ? reader.readPhoto(name, size, connection)
+                    : new PhotoFile(name, device.call(0x1009, null, PHOTO_HANDLE), connection);
+            if (photo.bytes().remaining() != size) {
+                photo.close();
+                throw new IOException("Размер снимка не совпал с описанием Sony");
+            }
+            return photo;
         } catch (Transport.PtpError e) {
             if (e.code == 0x2019 || e.code == 0x2009) return null;
             throw e;

@@ -16,7 +16,7 @@ public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoRead
     private final ByteBuffer request = ByteBuffer.allocateDirect(REQUEST_HEADER + 4096);
     private final ByteBuffer response = ByteBuffer.allocateDirect(RESPONSE_HEADER + 4 * 1024 * 1024);
     private final PreviewBuffer pool = new PreviewBuffer();
-    private ByteBuffer photoResponse;
+    private final PhotoBuffer photos = new PhotoBuffer();
     private long device;
 
     private static native long openDevice() throws IOException;
@@ -91,19 +91,41 @@ public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoRead
         return transfer(response, op, out, params);
     }
 
-    @Override public byte[] readPhoto(int size) throws IOException {
-        checkThread();
-        if (size <= 0 || size > Monitor.MAX_PHOTO_BYTES) throw new IOException("Недопустимый размер фото WIA");
-        int required = RESPONSE_HEADER + size;
-        // A single GetObject consumes the queued file. Let the WIA driver handle
-        // USB packet boundaries, retaining only one extra direct buffer for RAW.
-        ByteBuffer target = response;
-        if (required > response.capacity()) {
-            if (photoResponse == null || photoResponse.capacity() < required)
-                photoResponse = ByteBuffer.allocateDirect(required);
-            target = photoResponse;
+    // Independent from preview/status traffic. The WIA call and its exact-size output
+    // slice stay on the COM thread, only the read-only payload crosses to the writer.
+    static final class PhotoBuffer {
+        interface Receive { int into(ByteBuffer target) throws IOException; }
+        private ByteBuffer storage;
+        private ByteBuffer outstanding;
+
+        synchronized Monitor.PhotoFile read(String name, int size, long connection, Receive receive) throws IOException {
+            if (size <= 0 || size > Monitor.MAX_PHOTO_BYTES) throw new IOException("Недопустимый размер фото WIA");
+            if (outstanding!=null) throw new IOException("Предыдущий снимок ещё не записан");
+            int required=RESPONSE_HEADER+size;
+            // Allow small changes in compressed file size without reallocating the entire RAW.
+            if (storage==null || storage.capacity()<required) {
+                int block=1024*1024;
+                storage=ByteBuffer.allocateDirect(RESPONSE_HEADER+(size+block-1)/block*block);
+            }
+            ByteBuffer packet=storage.slice(0,required);
+            if (payloadSize(packet,receive.into(packet))!=size)
+                throw new IOException("Размер снимка не совпал с описанием Sony");
+            ByteBuffer payload=packet.slice(RESPONSE_HEADER,size).asReadOnlyBuffer();
+            outstanding=packet;
+            return new Monitor.PhotoFile(name,payload,connection,()->release(packet));
         }
-        return transfer(target.slice(0, required), 0x1009, null, Monitor.PHOTO_HANDLE);
+
+        private synchronized void release(ByteBuffer packet) {
+            // A repeated close of an older shot cannot release the current one.
+            if (outstanding==packet) outstanding=null;
+        }
+
+        synchronized void clear() { storage=null; }
+    }
+
+    @Override public Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {
+        checkThread();
+        return photos.read(name,size,connection,packet -> exchange(packet,0x1009,null,Monitor.PHOTO_HANDLE));
     }
 
     private byte[] transfer(ByteBuffer target, int op, byte[] out, int... params) throws IOException {
@@ -121,6 +143,6 @@ public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoRead
         checkThread();
         if (device != 0) release(device);
         device = 0;
-        photoResponse = null;
+        photos.clear();
     }
 }

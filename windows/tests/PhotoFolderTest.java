@@ -278,16 +278,36 @@ public final class PhotoFolderTest {
         assert java.util.Arrays.equals(JPEG, Files.readAllBytes(jpg));
     }
 
+    private static final class WiaCamera extends PhotoTest.Camera {
+        final WinUsb.PhotoBuffer packets=new WinUsb.PhotoBuffer();
+
+        @Override public Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {
+            return packets.read(name,size,connection,packet->{
+                try (var source=super.readPhoto(name,size,connection)) {
+                    packet.order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(0,(short)0x2001);
+                    packet.put(30,source.bytes(),0,size);
+                    return packet.capacity();
+                }
+            });
+        }
+
+        @Override public void close() {
+            packets.clear();
+            super.close();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "flags", "picker", "remap", "rescan"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "flags", "picker", "remap", "rescan",
+                "wia-write", "wia-remap", "wia-unsupported", "wia-largeRaw", "wia-reconnect"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
-            PhotoTest.Camera camera = new PhotoTest.Camera();
+            PhotoTest.Camera camera = test.startsWith("wia-") ? new WiaCamera() : new PhotoTest.Camera();
             try (Monitor app = new Monitor(() -> camera, UUID.randomUUID()); PhotoFolder folder = new PhotoFolder()) {
                 assert app.command("usb").contains("\"online\":true");
                 folder.open(root);
-                switch (test) {
+                switch (test.replace("wia-","")) {
                     case "write" -> writeFailure(root, folder, app, camera);
                     case "reconnect" -> reconnect(root, folder, app, camera);
                     case "unsupported" -> unsupported(root, folder, app, camera);

@@ -8,7 +8,60 @@ import java.util.Arrays;
 
 /** Run with -ea and -Djava.library.path=.../build/native. Does not open any devices. */
 public final class WinUsbTest {
+    private static Monitor.PhotoFile capture(WinUsb.PhotoBuffer photos, int n) throws IOException {
+        return photos.read("TEST.ARW",n,77,packet->{
+            assert packet.isDirect() && packet.capacity()==30+n;
+            packet.order(ByteOrder.LITTLE_ENDIAN).putShort(0,(short)0x2001);
+            for (int i=0;i<n;i++) packet.put(i+30,(byte)(n+i));
+            return packet.capacity();
+        });
+    }
+
+    private static void blocked(WinUsb.PhotoBuffer photos, int n) {
+        try {
+            photos.read("BAD",n,1,p->{throw new AssertionError("Driver should not have been called");});
+            throw new AssertionError("Invalid photo request accepted");
+        } catch (IOException expected) { }
+    }
+
+    private static void directPhotos() throws IOException {
+        var photos=new WinUsb.PhotoBuffer();
+        blocked(photos,0);
+        blocked(photos,Monitor.MAX_PHOTO_BYTES+1);
+        for (int count : new int[]{0,29,30,44,46}) {
+            try {
+                photos.read("BAD",15,1,p->{
+                    p.order(ByteOrder.LITTLE_ENDIAN).putShort(0,(short)0x2001);
+                    return count;
+                });
+                throw new AssertionError("Invalid WIA count "+count);
+            } catch (IOException expected) { }
+        }
+        try {
+            photos.read("BUSY",15,1,p->{
+                p.order(ByteOrder.LITTLE_ENDIAN).putShort(0,(short)0x2019);
+                return 30;
+            });
+            throw new AssertionError("Busy accepted");
+        } catch (Transport.PtpError error) { assert error.code==0x2019; }
+        var first=capture(photos,3000000);
+        assert first.bytes().isDirect() && first.bytes().isReadOnly();
+        assert first.bytes().remaining()==3000000 && first.connection()==77;
+        blocked(photos,10);
+        first.close();
+        try (var small=capture(photos,17)) {
+            first.close();
+            blocked(photos,5);
+            photos.clear();  // Simulate disconnect before a disk retry.
+            assert small.bytes().remaining()==17 && small.bytes().capacity()==17;
+            for (int i=0;i<17;i++) assert small.bytes().get(i)==(byte)(17+i);
+        }
+        try (var next=capture(photos,9)) { assert next.bytes().get(0)==9; }
+        System.out.println("PASS WIA direct buffers, exact sizes, pending ownership and disconnect");
+    }
+
     public static void main(String[] args) throws Exception {
+        directPhotos();
         ByteBuffer packet = ByteBuffer.allocateDirect(128);
         int size = WinUsb.encode(packet, 0x9207, new byte[]{2, 0}, 0xd2c8);
         assert size == 40 && packet.getShort(0) == (short) 0x9207;

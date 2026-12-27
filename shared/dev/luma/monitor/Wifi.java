@@ -193,10 +193,11 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         return exchange(op, out, params, false, 0);
     }
 
-    @Override public synchronized byte[] readPhoto(int size) throws IOException {
+    @Override public synchronized Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {
         if (size <= 0 || size > Monitor.MAX_PHOTO_BYTES) throw new IOException("Недопустимый размер фото PTP/IP");
         try {
-            return exchange(0x1009, null, new int[]{Monitor.PHOTO_HANDLE}, false, size);
+            byte[] bytes=exchange(0x1009, null, new int[]{Monitor.PHOTO_HANDLE}, false, size);
+            return new Monitor.PhotoFile(name, bytes, connection);
         } catch (PtpError e) {
             throw e;
         } catch (IOException e) {
