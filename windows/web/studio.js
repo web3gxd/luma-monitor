@@ -77,7 +77,7 @@ panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'),mask=$('pMask');
 let img=$('pImage'),opening=null,decoding=null,deferred=null,maskLimit=null,scopeMode=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0,unreadStars=false;
-let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
+let scale=1,pixelZoom=0,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
 const edits=new Map(),thumbnails=new Map();
 const key='photoPrefs';
@@ -224,6 +224,7 @@ async function edit(changes){
     if(shot.rating<0)return showError('Этот XMP содержит несовместимые метки. Исходный файл защищён');
     stopTimer();
     const m=mark(shot);
+    const filter=$('pFilter').value;
     const list=filtered(),next=list[list.indexOf(shot)+1];
     const value={rating:m.rating,pick:m.pick,...changes};
     if(value.rating===shot.rating&&value.pick===shot.pick)edits.delete(shot.id);
@@ -233,7 +234,9 @@ async function edit(changes){
         const written=await saveMarks(shot.id);
         if(!written||!review||opening||current()?.id!==shot.id)return;
     }
-    if((prefs.pQuick||prefs.pAdvance)&&next)openShot(items.find(i=>i.id===next.id));
+    // Saving can outlive a filter switch or an external change to the next shot.
+    if((prefs.pQuick||prefs.pAdvance)&&next&&filter===$('pFilter').value)
+        openShot(filtered().find(i=>i.id===next.id));
 }
 for(let n=1;n<=5;n++){
     const b=document.createElement('button');b.textContent='★';b.title=n+' из 5';
@@ -307,7 +310,14 @@ async function openShot(shot,automatic=false){
         decoding=null;
         if(signal.aborted||!studio||!items.some(i=>i.id===shot.id&&i.name===shot.name))return;
         if(!ready)throw Error('JPEG ещё не готов или повреждён');
-        const keep=review&&prefs.pKeep;
+        // Preserve the inspected point as a fraction of the frame. An EXIF
+        // rotation or higher-resolution companion can change both dimensions.
+        if(!prefs.pKeep)pixelZoom=0;
+        if(review&&pixelZoom){
+            tx*=next.naturalWidth/img.naturalWidth;
+            ty*=next.naturalHeight/img.naturalHeight;
+        }else tx=ty=0;
+        dragging=null;
         next.id=img.id;next.alt='';
         img.replaceWith(next);img.removeAttribute('src');img=next;
         // The two fixed-size overlays are reusable until the still or their settings change.
@@ -316,7 +326,6 @@ async function openShot(shot,automatic=false){
         objectUrl=url;url=null;review=true;selected=shot.id;
         pauseLive();
         $('pPhoto').hidden=false;
-        if(!keep){scale=1;tx=ty=0;}
         position();renderRoll();
         // Expensive full-image overlays only belong to the settled frame.
         // Never show a previous mask or histogram on a new photograph.
@@ -340,28 +349,33 @@ async function openShot(shot,automatic=false){
     }
 }
 function fit(){return Math.min(innerWidth/img.naturalWidth,innerHeight/img.naturalHeight);}
+function bound(z,native){return Math.min(Math.max(20,native),Math.max(Math.min(1,native),z));}
 function position(){
     if(!review)return;
+    // pixelZoom stores physical display pixels per image pixel. Zero means fit.
+    const native=one();
+    scale=pixelZoom?bound(pixelZoom*native,native):1;
     const w=img.naturalWidth*fit(),h=img.naturalHeight*fit();
     const dx=Math.max(0,(w*scale-innerWidth)/2),dy=Math.max(0,(h*scale-innerHeight)/2);
     tx=Math.min(dx,Math.max(-dx,tx));ty=Math.min(dy,Math.max(-dy,ty));
     const s=$('pSurface').style;
     s.width=w+'px';s.height=h+'px';
     s.transform='translate('+(innerWidth/2+tx-w*scale/2)+'px,'+(innerHeight/2+ty-h*scale/2)+'px) scale('+scale+')';
-    $('pStats').textContent=Math.round(100*scale*fit()*devicePixelRatio)+'%';
+    $('pStats').textContent=Math.round(100*scale/native)+'%';
     $('pPhoto').classList.toggle('grab',scale>1);
 }
 function zoomAt(z,x=innerWidth/2,y=innerHeight/2){
     if(!review)return;
     stopTimer();
     const native=one();
-    z=Math.min(Math.max(20,native),Math.max(Math.min(1,native),z));
+    const fitting=z==null;
+    z=fitting?1:bound(z,native);
     tx=(x-innerWidth/2)*(1-z/scale)+tx*z/scale;
     ty=(y-innerHeight/2)*(1-z/scale)+ty*z/scale;
-    scale=z;position();
+    pixelZoom=fitting?0:z/native;position();
 }
 function one(){return 1/(fit()*devicePixelRatio);}
-function toggleZoom(e){zoomAt(scale!==1?1:one()!==1?one():2,e?.clientX,e?.clientY);}
+function toggleZoom(e){zoomAt(scale!==1?null:one()!==1?one():2,e?.clientX,e?.clientY);}
 const photo=$('pPhoto');
 photo.onwheel=e=>{e.preventDefault();zoomAt(scale*Math.exp(-e.deltaY*.002),e.clientX,e.clientY);};
 photo.ondblclick=toggleZoom;
@@ -372,7 +386,7 @@ photo.onpointerdown=e=>{
 };
 photo.onpointermove=e=>{if(dragging){tx=e.clientX-dragging.x;ty=e.clientY-dragging.y;position();}};
 photo.onlostpointercapture=()=>dragging=null;
-action('pFit',()=>zoomAt(1));action('pOne',()=>zoomAt(one()));
+action('pFit',()=>zoomAt(null));action('pOne',()=>zoomAt(one()));
 action('pMinus',()=>zoomAt(scale/1.35));action('pPlus',()=>zoomAt(scale*1.35));
 action('pNext',()=>move(1));action('pPrev',()=>move(-1));
 action('pLive',live);
@@ -532,7 +546,7 @@ async function sync(choose=false){
             folder=data.folder;
             $('pFolderName').textContent=folder?folder.split(/[\\/]/).pop()||folder:'Папка или файлы';
             $('pDir').title=folder;
-            selected=null;edits.clear();$('pFilter').value='all';
+            selected=null;pixelZoom=0;edits.clear();$('pFilter').value='all';
             if(review)live();
         }
         rev=data.revision||0;
@@ -553,7 +567,8 @@ async function sync(choose=false){
         else if(upgraded)openShot(upgraded,deferred?.automatic||opening?.automatic||!!holdTimer);
         else if(index&&review&&!opening&&$('pFilter').value==='best'){
             const best=filtered();
-            if(best.length&&!best.includes(current()))openShot(best[0]);
+            const target=deferred?.id??selected;
+            if(best.length&&!best.some(i=>i.id===target))openShot(best[0]);
             else renderRoll();
         }
         else if(choose&&current())renderRoll();

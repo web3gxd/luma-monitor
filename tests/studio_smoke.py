@@ -3,6 +3,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+from arw_smoke import jpeg
 from web_smoke import WEB
 
 
@@ -188,7 +189,87 @@ def check_held_keys(page, caption, thumbs):
     print("PASS held key reversal, superseded decodes, no hidden thumbnails or misplaced edits")
 
 
+def check_deferred(page, caption, shots):
+    # A slow star index must not supersede a manual choice made just before minimize.
+    snapshot = [dict(s, rating=5) if s["id"] == 15 else s for s in shots]
+    page.evaluate("""items => {
+        const fetch=window.fetch, decode=Image.prototype.decode;
+        const t=window.indexTest={restore:()=>{window.fetch=fetch;Image.prototype.decode=decode;}};
+        const data=(revision,unreadStars)=>Response.json({folder:'Test',revision,items,unreadStars});
+        window.fetch=(url,options)=>{
+            if(url.startsWith('/photos?list:stars:'))
+                return new Promise(r=>t.complete=()=>r(data(5,false)));
+            if(url.startsWith('/photos?list:')&&!t.ready){t.ready=true;return Promise.resolve(data(4,true));}
+            return fetch(url,options);
+        };
+        Image.prototype.decode=async function(){
+            if(!t.release)await new Promise(r=>t.release=r);
+            await decode.call(this);
+        };
+    }""", snapshot)
+    page.wait_for_function("indexTest.ready")
+    page.select_option("#pFilter", "best")
+    page.wait_for_function("!!indexTest.complete&&!!indexTest.release")
+    page.evaluate("""() => {
+        document.querySelector('.roll [title="DSC00015.JPG"]').click();
+        idleFolder.hide(true);
+        indexTest.complete();
+        indexTest.release();
+    }""")
+    page.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+    page.evaluate("indexTest.restore();idleFolder.hide(false);delete document.hidden")
+    expect(caption).to_contain_text("DSC00015.JPG", timeout=2500)
+    expect(page.locator("#pIndex")).to_have_text("2 / 2")
+    page.select_option("#pFilter", "all")
+    page.keyboard.press("l")
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00022.JPG")
+    print("PASS restore manual selection after star index finishes in the background")
+
+
+def check_zoom(page, caption):
+    # The physical pixel scale should survive a fullscreen resize. The next
+    # photograph has a different aspect ratio and is larger than the screen.
+    stats = page.locator("#pStats")
+    surface = page.locator("#pSurface")
+    page.set_viewport_size({"width": 1024, "height": 720})
+    page.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    expect(stats).to_have_text("100%", timeout=1500)
+    assert abs(surface.bounding_box()["width"] * 2.25 - 1280) < 1
+    page.set_viewport_size({"width": 1280, "height": 853})
+    page.click("#pSetup")
+    page.check("#pKeep")
+    page.click("#pSetup")
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00003.JPG")
+    expect(stats).to_have_text("100%")
+    assert abs(surface.bounding_box()["height"] * 2.25 - 2250) < 1
+    page.click("#pPlus")
+    expect(stats).to_have_text("135%")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("DSC00004.JPG")
+    expect(stats).to_have_text("135%")
+    page.keyboard.press("l")
+    expect(page.locator("#pPhoto")).to_be_hidden()
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00004.JPG")
+    expect(stats).to_have_text("135%", timeout=750)
+    page.click("#pFit")
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00003.JPG")
+    expect(stats).to_have_text("85%")
+    page.click("#pOne")
+    page.click("#pSetup")
+    page.uncheck("#pKeep")
+    page.click("#pSetup")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("DSC00004.JPG")
+    expect(stats).to_have_text("225%")
+    print("PASS pixel zoom on resize, portrait switch, fit and reset")
+
+
 def check(page):
+    portrait = jpeg(1500, 2250)
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
     saved = []
@@ -208,6 +289,8 @@ def check(page):
             cmd = url.query
             if cmd.startswith("thumb:"):
                 thumbs.append(cmd)
+            if cmd == "image:3":
+                return route.fulfill(body=portrait, content_type="image/jpeg")
             if cmd.startswith(("image:", "thumb:")):
                 return route.fulfill(path=WEB / "teton.jpg")
             if cmd == "choose":
@@ -243,7 +326,7 @@ def check(page):
     page.click("#pOne")
     expect(page.locator("#pStats")).to_have_text("100%")
     assert abs(page.locator("#pSurface").bounding_box()["width"] * 2.25 - 1280) < 1
-    page.click("#pFit")
+    check_zoom(page, caption)
     expect(page.locator("#pStats")).to_have_text("225%")
     print("PASS 1:1 of a smaller photo on a high-DPI screen")
     page.evaluate("""() => {
@@ -349,6 +432,29 @@ def check(page):
     assert len(saved)==count
     print("PASS quick selection with simultaneous folder refresh and external conflict")
     expect(page.locator("#pApply")).to_be_disabled()
+    # While the XMP response is pending switch to Picks, excluding the previous
+    # next frame. The user should stay on their newly picked photograph.
+    page.evaluate("""() => {
+        const original=window.fetch;
+        const t=window.saveFilter={loads:0,restore:()=>window.fetch=original};
+        window.fetch=(url,options)=>{
+            if(url.startsWith('/photos?image:'))t.loads++;
+            if(url.startsWith('/photos?rate:'))return new Promise(r=>t.done=()=>r(Response.json({ok:true})));
+            return original(url,options);
+        };
+    }""")
+    page.keyboard.press("p")
+    page.wait_for_function("!!saveFilter.done")
+    page.select_option("#pFilter", "pick")
+    page.evaluate("saveFilter.done()")
+    expect(page.locator("#pApply")).to_have_text("XMP")
+    page.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+    assert page.evaluate("saveFilter.loads") == 0, "Advanced outside current filter"
+    expect(caption).to_contain_text("DSC00003.JPG")
+    expect(page.locator("#pIndex")).to_have_text("1 / 1")
+    page.evaluate("saveFilter.restore()")
+    page.select_option("#pFilter", "all")
+    print("PASS changing filter during quick save keeps selection in the new list")
     page.click("#pSetup")
     page.uncheck("#pQuick")
     page.click("#pSetup")
@@ -369,6 +475,7 @@ def check(page):
     check_settings(page)
     check_idle_folder(page)
     check_held_keys(page, caption, thumbs)
+    check_deferred(page, caption, shots)
     for i in range(21, 0, -1):
         page.keyboard.press("ArrowLeft")
         expect(caption).to_contain_text(f"DSC{i:05}.JPG")
