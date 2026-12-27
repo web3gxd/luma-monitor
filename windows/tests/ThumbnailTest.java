@@ -27,7 +27,10 @@ public final class ThumbnailTest {
                     source.setRGB(x, y, ((x / 4 + y / 4) % 2 == 0) ? 0 : 0xffffff);
             ImageIO.write(source, "jpeg", path.toFile());
             byte[] original = Files.readAllBytes(path);
-            var scaled = ImageIO.read(new ByteArrayInputStream(Thumbnail.read(path)));
+            byte[] tiny=Thumbnail.read(path);
+            if (NativeCore.available() && Boolean.parseBoolean(System.getProperty("luma.nativeThumbnail","true")))
+                assert Arrays.equals(tiny,Thumbnail.nativePreview(path,null)) : "Unexpected thumbnail fallback";
+            var scaled = ImageIO.read(new ByteArrayInputStream(tiny));
             assert Arrays.equals(original, Files.readAllBytes(path));
             assert scaled.getWidth() == 180 && scaled.getHeight() == 120;
             for (int y = 0; y < scaled.getHeight(); y++)
@@ -36,8 +39,44 @@ public final class ThumbnailTest {
         } finally { Files.deleteIfExists(path); }
     }
 
+    private static void embedded() throws Exception {
+        var path=Files.createTempFile("LUMA-тест-", ".ARW");
+        try {
+            var photo=new BufferedImage(360,240,BufferedImage.TYPE_INT_RGB);
+            int[] colors={0xff0000,0x00ff00,0x0000ff,0xffffff};
+            for (int y=0;y<240;y++) for (int x=0;x<360;x++)
+                photo.setRGB(x,y,colors[x/180+2*(y/120)]);
+            var stream=new java.io.ByteArrayOutputStream();
+            ImageIO.write(photo,"jpeg",stream);
+            byte[] jpg=stream.toByteArray();
+            byte[] original=ByteBuffer.allocate(128+jpg.length+1024).position(128).put(jpg).array();
+            Files.write(path,original);
+            // Quadrants in displayed order, including transpose and transverse reflection.
+            String[] corners={"0123","1032","3210","2301","0213","2031","3120","1302"};
+            for (int n=1;n<=8;n++) {
+                byte[] tiny=Thumbnail.nativePreview(path,new RawPreview(128,jpg.length,n));
+                assert tiny!=null && tiny.length<=256*1024;
+                var image=ImageIO.read(new ByteArrayInputStream(tiny));
+                int w=image.getWidth(),h=image.getHeight();
+                assert w==(n<5?180:120) && h==(n<5?120:180);
+                for (int k=0;k<4;k++) {
+                    int actual=image.getRGB((k%2*2+1)*w/4,(k/2*2+1)*h/4);
+                    int expected=colors[corners[n-1].charAt(k)-'0'];
+                    for (int shift:new int[]{0,8,16})
+                        assert Math.abs((actual>>shift&255)-(expected>>shift&255))<12 : "EXIF "+n+" corner "+k;
+                }
+            }
+            assert Thumbnail.nativePreview(path,new RawPreview(128,jpg.length-1,1))==null;
+            assert Thumbnail.nativePreview(path,new RawPreview(127,jpg.length+1,1))==null;
+            assert Thumbnail.nativePreview(path,new RawPreview(128,jpg.length,9))==null;
+            assert Thumbnail.nativePreview(path,new RawPreview(Long.MAX_VALUE,jpg.length,1))==null;
+            assert Arrays.equals(original,Files.readAllBytes(path));
+        } finally {Files.deleteIfExists(path);}
+    }
+
     public static void main(String[] args) throws Exception {
         fineDetail();
+        if (NativeCore.available()) embedded();
         for (var order : new ByteOrder[]{ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN}) {
             for (int i = 0; i <= 9; i++)
                 assert Thumbnail.orientation(exif(order, i).array()) == (i >= 1 && i <= 8 ? i : 1);

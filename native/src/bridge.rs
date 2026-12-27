@@ -39,17 +39,23 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_version(_: EnvUnowned, _
 }
 
 #[cfg(windows)]
-fn embedded(path: String) -> Option<[i64; 3]> {
-    use std::{fs::OpenOptions, io::BufReader, os::windows::fs::OpenOptionsExt};
+fn open_image(path: &str, stable: bool) -> Option<std::fs::File> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     // OPEN_REPARSE_POINT also protects the gap between the directory scan and open.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(0x0020_0000)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(0x0020_0000);
+    // WIC must keep the same bytes throughout decoding.
+    if stable {
+        options.share_mode(1);
     }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+#[cfg(windows)]
+fn embedded(path: String) -> Option<[i64; 3]> {
+    use std::io::BufReader;
+    let file = open_image(&path, false)?;
     let (range, orientation) =
         crate::arw::inspect(&mut BufReader::with_capacity(4096, file)).ok()??;
     Some([
@@ -78,6 +84,49 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_inspect<'a>(
             let out = JLongArray::new(env, info.len())?;
             out.set_region(env, 0, &info)?;
             Ok(out)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(windows)]
+fn thumbnail(path: &str, offset: i64, len: i64, orientation: i32) -> Option<Vec<u8>> {
+    let file = open_image(path, true)?;
+    let size = file.metadata().ok()?.len();
+    let start = u64::try_from(offset).ok()?;
+    let len = if offset == 0 && len == 0 {
+        size
+    } else {
+        u64::try_from(len).ok()?
+    };
+    let end = start.checked_add(len)?;
+    if !(32..=128 << 20).contains(&len) || end > size || (start == 0 && end != size) {
+        return None;
+    }
+    let orientation = crate::arw::thumbnail_orientation(
+        &mut std::io::BufReader::with_capacity(4096, &file),
+        &(start..end),
+        u16::try_from(orientation).ok()?,
+    )?;
+    crate::thumbnail::thumbnail(&file, start, len, orientation)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_Thumbnail_render<'a>(
+    mut scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    path: JString<'a>,
+    offset: i64,
+    len: i64,
+    orientation: i32,
+) -> JByteArray<'a> {
+    scope
+        .with_env(|env| -> Result<_> {
+            let path = path.try_to_string(env)?;
+            match thumbnail(&path, offset, len, orientation) {
+                Some(data) => env.byte_array_from_slice(&data),
+                None => Ok(JByteArray::null()),
+            }
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

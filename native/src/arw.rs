@@ -58,16 +58,14 @@ fn read_at(file: &mut (impl Read + Seek), at: u64, buf: &mut [u8]) -> io::Result
 }
 
 // JPEG readers already apply an embedded orientation, even if it differs from IFD0 in the RAW.
-fn has_orientation(b: &[u8]) -> bool {
+fn exif_orientation(b: &[u8]) -> Option<u16> {
     if b.len() < 14 || !b.starts_with(b"Exif\0\0") {
-        return false;
+        return None;
     }
     let b = &b[6..];
-    let Some((t, pos)) = Tiff::header(b) else {
-        return false;
-    };
+    let (t, pos) = Tiff::header(b)?;
     if pos < 8 || pos + 2 > b.len() as u64 {
-        return false;
+        return None;
     }
     let table = &b[pos as usize..];
     table[2..]
@@ -75,14 +73,20 @@ fn has_orientation(b: &[u8]) -> bool {
         .0
         .iter()
         .take(t.short(table) as usize)
-        .any(|e| t.short(e) == 0x112 && matches!(t.value(e), Some(1..=8)))
+        .find_map(|e| {
+            if t.short(e) != 0x112 {
+                return None;
+            }
+            t.value(e).filter(|n| (1..=8).contains(n)).map(|n| n as u16)
+        })
 }
 
 fn jpeg(
     file: &mut (impl Read + Seek),
     span: &Range<u64>,
-    mut orientation: u16,
-) -> io::Result<Option<(u32, u16)>> {
+    check_exif: bool,
+) -> io::Result<Option<(u32, Option<u16>)>> {
+    let mut orientation = None;
     let mut tag = [0; 2];
     read_at(file, span.start, &mut tag)?;
     if tag != [0xff, 0xd8] {
@@ -110,12 +114,10 @@ fn jpeg(
                 let width = u16::from_be_bytes([h[7], h[8]]) as u32;
                 pixels = width * height;
             }
-            0xe1 if orientation > 1 && h[4..9] == *b"Exif\0" => {
+            0xe1 if check_exif && orientation.is_none() && h[4..9] == *b"Exif\0" => {
                 let mut exif = vec![0; (len - 2) as usize];
                 read_at(file, p + 4, &mut exif)?;
-                if has_orientation(&exif) {
-                    orientation = 1;
-                }
+                orientation = exif_orientation(&exif);
             }
             0xda if len >= 8 && (1..=100_000_000).contains(&pixels) => {
                 return Ok(Some((pixels, orientation)));
@@ -126,6 +128,19 @@ fn jpeg(
         p += 2 + len;
     }
     Ok(None)
+}
+
+/// WIC scales the specified slice without applying EXIF rotation itself.
+pub(crate) fn thumbnail_orientation(
+    file: &mut (impl Read + Seek),
+    span: &Range<u64>,
+    fallback: u16,
+) -> Option<u16> {
+    if span.end.checked_sub(span.start)? < 32 || !(1..=8).contains(&fallback) {
+        return None;
+    }
+    let (_, exif) = jpeg(file, span, true).ok()??;
+    Some(exif.unwrap_or(fallback))
 }
 
 /// Largest valid embedded JPEG by pixel count and the orientation still needed for display.
@@ -180,11 +195,11 @@ pub fn inspect<R: Read + Seek>(file: &mut R) -> io::Result<Option<(Range<u64>, u
             continue;
         }
         let span = offset..offset + length;
-        if let Some((area, remaining)) = jpeg(file, &span, orientation)?
+        if let Some((area, exif)) = jpeg(file, &span, orientation > 1)?
             && area > pixels
         {
             pixels = area;
-            best = Some((span, remaining));
+            best = Some((span, if exif.is_some() { 1 } else { orientation }));
         }
     }
     Ok(best)
@@ -267,6 +282,17 @@ mod tests {
         let mut exif = vec![0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0];
         exif.extend(b"II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00");
         img.splice(2..2, exif);
+        let mut data = Cursor::new(tiff(true, &img));
+        assert_eq!(thumbnail_orientation(&mut data, &(50..118), 6), Some(8));
+        assert_eq!(thumbnail_orientation(&mut data, &(50..119), 6), None);
+        assert_eq!(
+            thumbnail_orientation(&mut data, &Range { start: 70, end: 50 }, 1),
+            None
+        );
+        assert_eq!(
+            thumbnail_orientation(&mut Cursor::new(tiff(true, &image(100))), &(50..82), 6),
+            Some(6)
+        );
         assert_eq!(
             inspect(&mut Cursor::new(tiff(true, &img))).unwrap(),
             Some((50..118, 1))

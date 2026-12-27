@@ -4,3 +4,5 @@ pub mod arw;
 mod bridge;
 pub mod frame;
 pub mod ptpip;
+#[cfg(windows)]
+mod thumbnail;

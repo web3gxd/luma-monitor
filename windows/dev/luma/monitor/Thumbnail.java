@@ -5,7 +5,6 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -20,6 +19,24 @@ import javax.imageio.stream.MemoryCacheImageOutputStream;
 /** Subsample the JPEG first. Rotate only the small preview and copy no metadata into it. */
 final class Thumbnail {
     private static native boolean scale(String path, int width, int height, byte[] output);
+    private static native byte[] render(String path, long offset, long length, int orientation);
+
+    static byte[] nativePreview(Path file, RawPreview preview) {
+        if (!NativeCore.available()) return null;
+        try {
+            return preview==null ? render(file.toString(),0,0,1)
+                    : render(file.toString(),preview.offset(),preview.length(),preview.orientation());
+        } catch (UnsatisfiedLinkError legacy) { return null; }
+    }
+
+    static byte[] read(Path file, RawPreview preview) throws IOException {
+        if (Boolean.parseBoolean(System.getProperty("luma.nativeThumbnail","true"))) {
+            byte[] tiny=nativePreview(file,preview);
+            if (tiny!=null) return tiny;
+        }
+        if (preview==null) return read(file, new FileImageInputStream(file.toFile()));
+        try (var in=preview.open(file)) { return read(null, new MemoryCacheImageInputStream(in)); }
+    }
 
     private static BufferedImage scaled(Path file, ImageReader decoder) throws IOException {
         int width = decoder.getWidth(0), height = decoder.getHeight(0);
@@ -43,11 +60,7 @@ final class Thumbnail {
     }
 
     static byte[] read(Path file) throws IOException {
-        return read(file, new FileImageInputStream(file.toFile()));
-    }
-
-    static byte[] read(InputStream embedded) throws IOException {
-        return read(null, new MemoryCacheImageInputStream(embedded));
+        return read(file, (RawPreview)null);
     }
 
     private static byte[] read(Path file, ImageInputStream in) throws IOException {

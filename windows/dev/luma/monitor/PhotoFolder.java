@@ -701,22 +701,23 @@ final class PhotoFolder implements AutoCloseable {
                 Rating mark=ratings.get(id);
                 ex.getResponseHeaders().set("X-Luma-Mark",mark.stars+","+mark.pick);
             }
-            if (small && view==null) data=Thumbnail.read(shot.image.path);
+            if (small) data=Thumbnail.read(shot.image.path,view);
             else try (var in=view==null ? Files.newInputStream(shot.image.path,LinkOption.NOFOLLOW_LINKS)
                     : view.open(shot.image.path)) {
                 if (!shot.image.unchanged()) {
                     ex.sendResponseHeaders(404,-1);
                     return;
                 }
-                if (!small) {
-                    ex.sendResponseHeaders(200,view==null?shot.image.size:view.bytes());
-                    in.transferTo(ex.getResponseBody());
-                    return;
-                }
-                data=Thumbnail.read(in);
+                ex.sendResponseHeaders(200,view==null?shot.image.size:view.bytes());
+                in.transferTo(ex.getResponseBody());
+                return;
             }
             synchronized (this) {
                 if (!shot.equals(shots.get(id))) {
+                    ex.sendResponseHeaders(404,-1);
+                    return;
+                }
+                if (!shot.image.unchanged()) {
                     ex.sendResponseHeaders(404,-1);
                     return;
                 }
