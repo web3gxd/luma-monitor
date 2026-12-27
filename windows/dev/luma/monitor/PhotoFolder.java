@@ -34,7 +34,10 @@ final class PhotoFolder implements AutoCloseable {
     }
     private record Shot(long id, Asset jpg, Asset raw) {}
     private final Map<Long,Shot> shots = new HashMap<>();
-    private final Map<String,Asset> pairs = new HashMap<>();
+    private final Map<String,Asset> pairs = new LinkedHashMap<>(16,0.75f,true);
+    // Only the very next object can complete a pair across a folder change.
+    private record Partial(String key, Asset file, Object rootId) {}
+    private Partial last;
     private long connection;
     private final Set<Path> published = new HashSet<>();
     private final Map<Long,byte[]> cache = new LinkedHashMap<>();
@@ -119,6 +122,10 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     private void requireRoot() throws IOException {
+        requireRoot(root,rootId);
+    }
+
+    private static void requireRoot(Path root, Object rootId) throws IOException {
         Object current;
         try { current = identity(root); }
         catch (IOException e) { throw new IOException("Нет доступа к папке съёмки. Проверь диск", e); }
@@ -141,7 +148,7 @@ final class PhotoFolder implements AutoCloseable {
             Index index = readDirectory(next,chosen);
             if (!nextId.equals(identity(next))) throw new IOException("Папка изменилась во время открытия");
             // Keep the old selection until the new folder can be read in full.
-            if (!same) close();
+            if (!same) releaseFolder(true);
             else if (watch != null) watch.close();
             watch = events;
             root = next;
@@ -205,6 +212,8 @@ final class PhotoFolder implements AutoCloseable {
         for (var entry : index.jpgs.entrySet()) {
             String key = entry.getKey();
             Asset jpg = entry.getValue(), raw = index.ambiguous.contains(key)?null:index.raws.get(key);
+            // Full Unicode uppercasing can collapse distinct Windows names (Straße and STRASSE).
+            if (raw!=null && !raw.path.equals(sibling(jpg,".ARW"))) raw=null;
             Shot old = previous.get(key);
             boolean same = old != null && old.jpg.equals(jpg) && (old.raw == null || old.raw.equals(raw));
             long id = same ? old.id : ++serial;
@@ -228,9 +237,21 @@ final class PhotoFolder implements AutoCloseable {
     }
     private int rawOnly;
 
+    private static Path sibling(Asset image, String suffix) {
+        String name=image.name();
+        return image.path.resolveSibling(name.substring(0,name.lastIndexOf('.'))+suffix);
+    }
+
     private static Path sidecar(Shot s) {
-        String name = s.jpg.name();
-        return s.jpg.path.resolveSibling(name.substring(0,name.lastIndexOf('.'))+".xmp");
+        return sibling(s.raw!=null?s.raw:s.jpg,".xmp");
+    }
+
+    private static boolean validPair(Shot s) throws IOException {
+        if (s==null || s.raw==null || !s.raw.path.equals(sibling(s.jpg,".ARW"))
+                || !s.jpg.unchanged() || !s.raw.unchanged()) return false;
+        // A second crop can arrive before the next debounced folder scan.
+        String other=s.jpg.name().toUpperCase(Locale.ROOT).endsWith(".JPG")?".JPEG":".JPG";
+        return Files.notExists(sibling(s.jpg,other), LinkOption.NOFOLLOW_LINKS);
     }
 
     private static String xmp(Rating rating) {
@@ -311,7 +332,7 @@ final class PhotoFolder implements AutoCloseable {
         requireRoot();
         String[] parts=cmd.split(":");
         Shot s=shots.get(Long.parseLong(parts[1]));
-        if (s==null || s.raw==null || !s.jpg.unchanged() || !s.raw.unchanged())
+        if (!validPair(s))
             throw new IOException("Пара ARW + JPEG изменилась. Проверь кадр заново");
         Rating stars=new Rating(Integer.parseInt(parts[2]),Integer.parseInt(parts[3]));
         Path target=sidecar(s);
@@ -333,7 +354,7 @@ final class PhotoFolder implements AutoCloseable {
                 throw new IOException("XMP превышает 4 МиБ. Сохранение отменено");
             Files.write(temp,data);
             requireRoot();
-            if (!s.jpg.unchanged() || !s.raw.unchanged() || (exists && !before.unchanged()))
+            if (!validPair(s) || (exists && !before.unchanged()))
                 throw new IOException("Файлы изменились во время записи");
             if (exists) {
                 Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
@@ -352,11 +373,12 @@ final class PhotoFolder implements AutoCloseable {
         boolean raw = b.length>8 && b[0]==73 && b[1]==73 && b[2]==42 && b[3]==0;
         if (!jpeg && !raw) {
             waiting = null;
+            last = null;
             throw new IOException("Файл Sony пропущен. Проверь оригинал на карте и формат RAW + JPEG");
         }
-        requireRoot();
         if (connection != photo.connection()) {
             pairs.clear();
+            last=null;
             connection = photo.connection();
         }
         String name = photo.name();
@@ -365,18 +387,36 @@ final class PhotoFolder implements AutoCloseable {
         if (key.matches("CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]")) key = "SONY_"+key;
         String ext = jpeg ? ".JPG" : ".ARW";
         Asset first = named ? pairs.get(key) : null;
-        String base = first != null ? stem(first.name()) : key;
-        boolean second = first != null && first.name().endsWith(jpeg?".ARW":".JPG") && first.unchanged()
-                && !Files.exists(root.resolve(base+ext),LinkOption.NOFOLLOW_LINKS)
-                && !Files.exists(root.resolve(base+".JPEG"),LinkOption.NOFOLLOW_LINKS)
-                && !Files.exists(root.resolve(base+".xmp"),LinkOption.NOFOLLOW_LINKS);
-        if (!second) {
-            base = key;
-            for (int i=1; Files.exists(root.resolve(base+".ARW")) || Files.exists(root.resolve(base+".JPG"))
-                    || Files.exists(root.resolve(base+".JPEG")) || Files.exists(root.resolve(base+".xmp")); i++) base = key+"_"+i;
+        Path folder=root;
+        Object owner=rootId;
+        String opposite=jpeg?".ARW":".JPG";
+        if (named && last!=null && last.key.equals(key) && last.file.name().endsWith(opposite)) {
+            first=last.file;
+            folder=first.path.getParent();
+            owner=last.rootId;
         }
-        Path dest = root.resolve(base+ext);
-        Path temp = Files.createTempFile(root,".luma-",".part");
+        requireRoot(folder,owner);
+        String base = first != null ? stem(first.name()) : key;
+        boolean second = first != null && first.name().endsWith(opposite) && first.unchanged()
+                && !Files.exists(folder.resolve(base+ext),LinkOption.NOFOLLOW_LINKS)
+                && !Files.exists(folder.resolve(base+".JPEG"),LinkOption.NOFOLLOW_LINKS)
+                // Lightroom may already have saved the RAW's edit before the JPEG arrives.
+                && (jpeg || (Files.notExists(folder.resolve(base+".xmp"),LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(folder.resolve(base+".acr"),LinkOption.NOFOLLOW_LINKS)));
+        if (!second) {
+            // A renamed or replaced first file no longer authorizes a write to the previous folder.
+            if (!folder.equals(root) || !owner.equals(rootId)) {
+                requireRoot();
+                folder=root;
+                owner=rootId;
+            }
+            base = key;
+            for (int i=1; Files.exists(folder.resolve(base+".ARW")) || Files.exists(folder.resolve(base+".JPG"))
+                    || Files.exists(folder.resolve(base+".JPEG")) || Files.exists(folder.resolve(base+".xmp"))
+                    || Files.exists(folder.resolve(base+".acr")); i++) base = key+"_"+i;
+        }
+        Path dest = folder.resolve(base+ext);
+        Path temp = Files.createTempFile(folder,".luma-",".part");
         try {
             // Larger writes reduce Windows I/O calls without another full RAW-sized buffer.
             int block = 1024 * 1024;
@@ -384,13 +424,23 @@ final class PhotoFolder implements AutoCloseable {
                 for (int pos=0; pos<b.length; pos+=block)
                     out.write(b,pos,Math.min(block,b.length-pos));
             }
-            requireRoot();
+            requireRoot(folder,owner);
             Files.move(temp,dest);
             waiting = null;
+            last = null;
         } finally { Files.deleteIfExists(temp); }
         Asset saved = Asset.read(dest);
         if (saved==null) throw new IOException("Файл перемещён сразу после записи. Проверь папку");
-        if (second) pairs.remove(key); else if (named) pairs.put(key,saved);
+        if (!folder.equals(root) || !owner.equals(rootId)) return null;
+        if (second) {
+            pairs.remove(key);
+            if (!selection.isEmpty() && !selection.containsKey(base)) return null;
+        } else if (named) {
+            last=new Partial(key,saved,owner);
+            // Bound unmatched names in long JPEG-only sessions. No image bytes are retained.
+            pairs.put(key,saved);
+            if (pairs.size()>64) pairs.remove(pairs.keySet().iterator().next());
+        }
         published.add(dest.getFileName());
         if (!selection.isEmpty()) selection.put(stem(saved.name()),"");
         // Direct captures only change one pair, even in a folder with thousands of frames.
@@ -466,7 +516,7 @@ final class PhotoFolder implements AutoCloseable {
 
     synchronized String command(String cmd, Monitor camera) throws Exception {
         if (cmd.equals("choose") && !choose()) return "{}";
-        if (cmd.equals("end")) { close(); return "{}"; }
+        if (cmd.equals("end")) { releaseFolder(true); return "{}"; }
         if (root==null) return "{\"folder\":\"\",\"items\":[]}";
         if (cmd.startsWith("rate:")) return rate(cmd);
         String latest = "";
@@ -479,6 +529,7 @@ final class PhotoFolder implements AutoCloseable {
                 }
                 if (waiting==null) break;
                 Path saved = saveWaiting();
+                if (saved==null) break; // Finished the old selection. Leave the next shot queued.
                 latest = saved.getFileName().toString();
                 if (latest.endsWith(".JPG")) break;
             }
@@ -538,12 +589,17 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     @Override public synchronized void close() throws IOException {
+        releaseFolder(false);
+    }
+
+    private void releaseFolder(boolean keepLast) throws IOException {
         if (waiting != null) saveWaiting();
         if (watch!=null) watch.close();
         watch=null;
         root=null;
         rootId=null;
         pairs.clear();
+        if (!keepLast) last=null;
         published.clear();
         shots.clear();
         ratings.clear();
