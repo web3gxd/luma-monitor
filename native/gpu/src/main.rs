@@ -366,7 +366,7 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 }
-fn run(lab: &Lab, dir: &Path, n: u32) -> Result<()> {
+fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
     let rgb = fs::read(dir.join("resolve.rgb"))?;
     if rgb.len() != 33 * 33 * 33 * 3 {
         return Err("Expected RGB8 33^3 profile".into());
@@ -382,6 +382,18 @@ fn run(lab: &Lab, dir: &Path, n: u32) -> Result<()> {
         peak_color: 1,
         ..grade
     };
+    #[cfg(any(windows, target_os = "android"))]
+    if let Some(mode) = replay {
+        let scene = Scene::new(lab, 1024, 576, fs::read(dir.join("frame.rgba"))?, &rgb);
+        let options = if mode == "clean" { &grade } else { &peak };
+        return transfer::test(
+            &scene,
+            &mut fs::read(dir.join("frame.jpg"))?,
+            options,
+            n,
+            Some(mode),
+        );
+    }
     let chart = Scene::new(lab, 192, 23, fs::read(dir.join("chart.rgba"))?, &rgb);
     chart.check("source", &source, &lut)?;
     chart.check("flip", &Settings { flip: 1, ..source }, &lut)?;
@@ -424,7 +436,13 @@ fn run(lab: &Lab, dir: &Path, n: u32) -> Result<()> {
         scene.timed("peak_wave", &peak, n, Work::PreviewWithWave)?;
         scene.timed("upload_peak_wave", &peak, n, Work::UploadWithWave)?;
         #[cfg(any(windows, target_os = "android"))]
-        transfer::test(&scene, &mut fs::read(dir.join("frame.jpg"))?, &peak, n)?;
+        transfer::test(
+            &scene,
+            &mut fs::read(dir.join("frame.jpg"))?,
+            &peak,
+            n,
+            None,
+        )?;
     }
     Ok(())
 }
@@ -445,5 +463,11 @@ fn main() -> Result<()> {
     if n > 1024 {
         return Err("too many iterations".into());
     }
-    run(&pollster::block_on(Lab::init(backend))?, &dir, n)
+    let replay = args.next();
+    run(
+        &pollster::block_on(Lab::init(backend))?,
+        &dir,
+        n,
+        replay.as_deref(),
+    )
 }

@@ -74,10 +74,106 @@ def build(work, source, apk):
     return [jar, library]
 
 
+def power_test(adb, client, work, folder, mode, frames):
+    """Measure only a paced offscreen replay, outside setup, calibration and cleanup."""
+    import json
+    import re
+    import time
+
+    from pixel_smoke import power
+
+    def temperature():
+        raw = adb("shell", "dumpsys", "battery")
+        value = int(re.search(r"\btemperature:\s*(-?\d+)", raw)[1]) / 10
+        if value >= 39:
+            raise RuntimeError("Let the test device cool before another run")
+        return value
+
+    def usage(pid):
+        raw = adb("shell", "cat", "/proc/uptime", f"/proc/{pid}/stat")
+        return float(raw.split()[0]), sum(
+            map(int, raw.rsplit(")", 1)[1].split()[11:13])
+        )
+
+    before = temperature()
+    ticks = int(adb("shell", "getconf", "CLK_TCK"))
+    key = "luma-" + secrets.token_hex(12)
+    config = "/data/misc/perfetto-configs/" + key + ".cfg"
+    trace = "/data/misc/perfetto-traces/" + key + ".pb"
+    sample_ms = (frames // 30 - 4) * 1000
+    (work / "power.cfg").write_text(
+        """
+        buffers: { size_kb: 4096 fill_policy: RING_BUFFER }
+        data_sources: { config {
+            name: "android.power"
+            android_power_config { battery_poll_ms: 500 collect_power_rails: true }
+        } }
+        duration_ms: """
+        + str(sample_ms),
+        encoding="ascii",
+    )
+    log = work / "run.log"
+    command = [
+        *client,
+        "shell",
+        folder + "/luma-render",
+        "vulkan",
+        folder,
+        str(frames),
+        mode,
+    ]
+    try:
+        adb("push", str(work / "power.cfg"), config)
+        with (
+            log.open("wb") as stream,
+            subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT) as proc,
+        ):
+            end = time.monotonic() + 12
+            while proc.poll() is None and time.monotonic() < end:
+                match = re.search(rb"ready=\w+ pid=(\d+)", log.read_bytes())
+                if match:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(
+                    "Replay did not start: " + log.read_text(errors="replace")[-400:]
+                )
+            pid = int(match[1])
+            t0, c0 = usage(pid)
+            adb("shell", "perfetto", "--txt", "-c", config, "-o", trace)
+            t1, c1 = usage(pid)
+            proc.wait(timeout=12)
+        report = log.read_text(errors="replace")
+        print(report.strip(), flush=True)
+        if (
+            proc.returncode
+            or f"replay_frames={frames} " not in report
+            or t1 - t0 < sample_ms / 1000 - 0.5
+        ):
+            raise RuntimeError("Incomplete replay")
+        adb("pull", trace, str(work / "power.pb"))
+        print(
+            json.dumps(
+                dict(
+                    profile=mode,
+                    cores=round((c1 - c0) / ticks / (t1 - t0), 4),
+                    battery_begin_C=before,
+                    battery_end_C=temperature(),
+                    **power(work / "power.pb"),
+                )
+            ),
+            flush=True,
+        )
+    finally:
+        adb("shell", "rm", "-f", config, trace)
+
+
 def run(args, work):
+    client = [SDK / "platform-tools/adb", "-s", args.serial]
+
     def adb(*cmd):
         return subprocess.check_output(
-            [SDK / "platform-tools/adb", "-s", args.serial, *cmd],
+            [*client, *cmd],
             text=True,
             timeout=100,
         ).strip()
@@ -107,7 +203,9 @@ def run(args, work):
             cleanup.callback(adb, "shell", "rm", "-f", dest)
             adb("push", str(file), dest)
             adb("shell", "chmod", "500" if file.name == "luma-render" else "400", dest)
-        if args.gpu:
+        if args.power:
+            power_test(adb, client, work, directory, args.power, args.iterations)
+        elif args.gpu:
             result = directory + "/graded.rgba"
             cleanup.callback(adb, "shell", "rm", "-f", result)
             print(
@@ -153,11 +251,25 @@ if __name__ == "__main__":
     )
     parser.add_argument("--iterations", type=int, default=48)
     parser.add_argument(
+        "--power",
+        choices=("clean", "peak", "wave", "copy"),
+        help="Measure the offscreen pipeline at 30 fps. Use 300 to 1020 frames.",
+    )
+    parser.add_argument(
         "--check",
         type=Path,
         help="Local Resolve export to compare against the device results",
     )
     options = parser.parse_args()
+    if options.power and (
+        not options.gpu
+        or options.check
+        or not 300 <= options.iterations <= 1020
+        or options.iterations % 30
+    ):
+        parser.error(
+            "--power needs --gpu, a whole 10 to 34 seconds at 30 fps and no chart export"
+        )
     if not __debug__ or not 0 <= options.iterations <= 1024:
         parser.error("Use assertions and 0 to 1024 iterations")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:

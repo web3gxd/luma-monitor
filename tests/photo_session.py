@@ -2,27 +2,27 @@
 
 import argparse
 import hashlib
-from io import BytesIO
 import os
-from pathlib import Path
 import statistics
-from struct import pack
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-
-from PIL import Image
-from playwright.sync_api import expect, sync_playwright
+from io import BytesIO
+from pathlib import Path
+from struct import pack
+from typing import ClassVar
 
 import desktop_smoke
-from endurance import desktop_process
 import mock_sony
+from endurance import desktop_process
 from photo_smoke import StudioCamera
+from PIL import Image
+from playwright.sync_api import expect, sync_playwright
 from reconnect_smoke import until
 
 
 class SessionCamera(StudioCamera):
-    hashes = []
+    hashes: ClassVar[list[list[bytes]]] = []
     raw_payload = jpeg_payload = b""
 
     def capture(self):
@@ -68,11 +68,31 @@ def shoot(page, url, host, shots):
     until(page, "!!document.fullscreenElement")
     proc = desktop_process()
     times = []
+    ready = []
     for i in range(shots):
+        # Playwright's expect() backs off between checks. Timestamp the decoded
+        # image at replacement in the page, independently of the test runner.
+        page.evaluate("""expected => {
+            window.lumaReady = null;
+            const surface = document.getElementById('pSurface');
+            document.getElementById('pTake').addEventListener('click', () => {
+                const start = performance.now();
+                const observer = new MutationObserver(() => {
+                    const image = document.getElementById('pImage');
+                    if (!image?.complete || image.naturalWidth !== 6000 || image.naturalHeight !== 4000 ||
+                        !document.getElementById('pCaption').textContent.includes(expected)) return;
+                    observer.disconnect();
+                    window.lumaReady = performance.now() - start;
+                });
+                observer.observe(surface, {childList:true});
+            }, {once:true, capture:true});
+        }""", name(i) + ".JPG")
         start = time.monotonic()
         page.click("#pTake")
         expect(page.locator("#pCaption")).to_contain_text(name(i) + ".JPG", timeout=15000)
         shown = time.monotonic() - start
+        page.wait_for_function("window.lumaReady !== null", timeout=2500)
+        ready.append(page.evaluate("window.lumaReady"))
         expect(page.locator("#pPick")).to_be_enabled(timeout=10000)
         expect(page.locator("#pCaption")).to_contain_text("ARW + JPEG")
         elapsed = time.monotonic() - start
@@ -82,7 +102,8 @@ def shoot(page, url, host, shots):
         usage = ""
         if proc:
             usage = f"rss={proc.memory_info().rss / 1048576:.1f}MiB handles={proc.num_handles()}"
-        print(i, "JPEG" if i % 2 else "RAW", f"shown={shown:.3f}s paired={elapsed:.3f}s", usage, flush=True)
+        print(i, "JPEG" if i % 2 else "RAW", f"shown={shown:.3f}s paired={elapsed:.3f}s",
+              f"decoded={ready[-1]:.1f}ms", usage, flush=True)
         times.append(shown)
     page.keyboard.press("Control+s")
     expect(page.locator("#pApply")).to_have_text("XMP", timeout=15000)
@@ -92,6 +113,7 @@ def shoot(page, url, host, shots):
     expect(page.locator("#studio")).to_be_hidden()
     until(page, "!document.fullscreenElement")
     print(f"PASS {shots} shots, median to review {statistics.median(times):.3f}s, max {max(times):.3f}s")
+    print(f"PASS click to decoded 24 MP image in DOM, median {statistics.median(ready):.1f}ms, max {max(ready):.1f}ms")
 
 
 def reopen(page, url, shots):
