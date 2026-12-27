@@ -11,7 +11,7 @@ use jni::{
     sys::{JNIEnv, jobject},
 };
 use luma_render::{
-    output::Output,
+    output::{Output, Viewport},
     player::{Player, Status},
     reference::Settings,
 };
@@ -185,6 +185,7 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_detach(
                 .is_some_and(|a| a.generation == generation)
             {
                 d.attached = None;
+                d.player.clear_waveform();
             }
             Ok(())
         })
@@ -270,9 +271,61 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_submit<'a>(
                 Status::InvalidJpeg => 3,
                 Status::Rebind => {
                     d.attached = None;
+                    d.player.clear_waveform();
                     4
                 }
             })
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_waveform<'a>(
+    scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    generation: i64,
+    grid: JByteArray<'a>,
+    rect: JIntArray<'a>,
+    hz: i32,
+) {
+    invoke(scope, |env| {
+        display(|d| {
+            let Some(a) = d.attached.as_ref().filter(|a| a.generation == generation) else {
+                return Ok(());
+            };
+            if hz == 0 {
+                d.player.clear_waveform();
+                return Ok(());
+            }
+            if rect.len(env)? != 4 || grid.len(env)? != 520 * 210 * 4 {
+                return Err("invalid waveform arguments".into());
+            }
+            let mut area = [0; 4];
+            rect.get_region(env, 0, &mut area)?;
+            let [x, y, width, height] = area;
+            let area = Viewport {
+                x: x.try_into()?,
+                y: y.try_into()?,
+                width: width.try_into()?,
+                height: height.try_into()?,
+            };
+            d.player.waveform(
+                &a.output,
+                area,
+                &env.convert_byte_array(&grid)?,
+                hz.try_into()?,
+            )?;
+            Ok(())
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_updates(
+    scope: EnvUnowned,
+    _: JClass,
+) -> i32 {
+    invoke(scope, |_| {
+        display(|d| Ok(d.player.waveform_updates() as i32))
     })
 }

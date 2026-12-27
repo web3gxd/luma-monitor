@@ -4,8 +4,9 @@ use crate::{
     COLOR, Monitor,
     cube::Cube,
     live::{Decoder, Upload},
-    output::Output,
+    output::{Output, Viewport},
     reference::Settings,
+    waveform::Waveform,
 };
 use wgpu::*;
 
@@ -25,6 +26,9 @@ pub struct Player {
     device: Device,
     queue: Queue,
     monitor: Monitor,
+    settings: Settings,
+    amount: Option<u8>,
+    panel: Option<Waveform>,
     decoder: Decoder,
     upload: Upload,
     view: TextureView,
@@ -78,39 +82,98 @@ impl Player {
             device: device.clone(),
             queue: queue.clone(),
             monitor,
+            settings: Settings::default(),
+            amount: imported.map(|_| 100),
+            panel: None,
             decoder: Decoder::new()?,
             upload: Upload::new(device, &input)?,
             view: texture(TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()),
         })
     }
 
-    pub fn configure(&self, settings: &Settings) {
-        self.monitor.configure(&self.queue, settings);
+    fn invalidate_panel(&mut self) {
+        if let Some(panel) = &mut self.panel {
+            panel.invalidate();
+        }
     }
 
-    pub fn set_amount(&self, percent: u8) -> Result<()> {
-        Ok(self.monitor.set_amount(&self.queue, percent)?)
+    pub fn configure(&mut self, settings: &Settings) {
+        if self.settings == *settings {
+            return;
+        }
+        // Scopes always read the graded input before screen-space assists.
+        if self.settings.profile != settings.profile {
+            self.invalidate_panel();
+        }
+        self.monitor.configure(&self.queue, settings);
+        self.settings = *settings;
+    }
+
+    pub fn set_amount(&mut self, percent: u8) -> Result<()> {
+        let percent = percent.min(100);
+        if self.amount == Some(percent) {
+            return Ok(());
+        }
+        self.monitor.set_amount(&self.queue, percent)?;
+        self.amount = Some(percent);
+        self.invalidate_panel();
+        Ok(())
+    }
+
+    /// The host supplies the same 520×210 RGBA8 grid it already uses for labels.
+    /// No background timer. Zero removes both the graph and its cached resources.
+    pub fn waveform(
+        &mut self,
+        output: &Output<'_>,
+        area: Viewport,
+        grid: &[u8],
+        hz: u32,
+    ) -> Result<()> {
+        self.panel = if hz == 0 {
+            None
+        } else {
+            Some(Waveform::new(
+                &self.device,
+                &self.queue,
+                &self.monitor,
+                output.format(),
+                area,
+                grid,
+                hz,
+            )?)
+        };
+        Ok(())
+    }
+
+    pub fn clear_waveform(&mut self) {
+        self.panel = None;
+    }
+
+    pub fn waveform_updates(&self) -> u32 {
+        self.panel.as_ref().map_or(0, |p| p.updates)
     }
 
     pub fn bind<'w>(
-        &self,
+        &mut self,
         surface: Surface<'w>,
         adapter: &Adapter,
         size: [u32; 2],
         left: bool,
     ) -> Result<Output<'w>> {
         let mut output = Output::new(surface, adapter, &self.view, left, false)?;
+        self.panel = None;
         self.resize(&mut output, size)?;
         Ok(output)
     }
 
-    pub fn resize(&self, output: &mut Output<'_>, size: [u32; 2]) -> Result<()> {
+    pub fn resize(&mut self, output: &mut Output<'_>, size: [u32; 2]) -> Result<()> {
         if size
             .into_iter()
             .any(|d| d > self.device.limits().max_texture_dimension_2d)
         {
             return Err("display exceeds texture limit".into());
         }
+        self.invalidate_panel();
         output.resize(&self.device, size);
         Ok(())
     }
@@ -140,7 +203,12 @@ impl Player {
         };
         let encoder = self.device.create_command_encoder(&Default::default());
         frame.submit(&self.queue, encoder, |encoder| {
-            screen.draw(encoder, &self.monitor, 0)
+            if let Some(panel) = self.panel.as_mut().filter(|p| p.fits(screen.texture())) {
+                panel.prepare(encoder, &self.monitor);
+                screen.draw_with(encoder, &self.monitor, 0, |pass| panel.draw(pass));
+            } else {
+                screen.draw(encoder, &self.monitor, 0);
+            }
         })?;
         screen.present(&self.queue);
         Ok(Status::Presented)

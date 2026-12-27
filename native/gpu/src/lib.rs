@@ -11,6 +11,8 @@ pub mod output;
 pub mod player;
 pub mod reference;
 pub mod scopes;
+#[cfg(any(windows, target_os = "android"))]
+mod waveform;
 
 pub const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 
@@ -243,6 +245,17 @@ impl Monitor {
         slot: usize,
         timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
     ) {
+        self.draw_with(encoder, target, slot, timestamp_writes, |_| {});
+    }
+
+    fn draw_with(
+        &self,
+        encoder: &mut CommandEncoder,
+        target: &TextureView,
+        slot: usize,
+        timestamp_writes: Option<RenderPassTimestampWrites<'_>>,
+        overlay: impl FnOnce(&mut RenderPass<'_>),
+    ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("viewfinder"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -263,5 +276,6 @@ impl Monitor {
             pass.set_bind_group(1, group, &[]);
         }
         pass.draw(0..3, 0..1);
+        overlay(&mut pass);
     }
 }

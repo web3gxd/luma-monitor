@@ -1,0 +1,49 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:">
+<style>body{margin:0;background:#000}canvas{display:block;width:100vw;height:100vh}#wave{position:absolute;bottom:16px;left:16px;width:260px;height:105px}</style>
+<canvas id="preview" width="1024" height="576"></canvas>
+<canvas id="wave" width="520" height="210"></canvas>
+<!--SHADERS-->
+<script>
+'use strict';
+window.onerror = message => Trial.fail(String(message));
+window.onunhandledrejection = event => Trial.fail(String(event.reason));
+</script>
+<!--SCRIPTS-->
+<script>
+'use strict';
+const gpu = monitorGpu(document.getElementById('preview'));
+const bytes = Uint8Array.from(atob('SCENE_BYTES'), c => c.charCodeAt(0));
+const blob = new Blob([bytes], {type:'image/jpeg'});
+const opt = {log:true,curve:'resolve',peak:true,peakColor:1,sensitivity:61};
+const panel = document.getElementById("wave");
+const wave = USE_WAVE;
+if (!wave) panel.remove();
+async function replay(count) {
+    let graphs = 0;
+    const plot = data => {
+        scope(panel, "wave", data);
+        graphs++;
+    };
+    const start = performance.now();
+    const until = async i => {
+        const ms = start + i * (1000/30) - performance.now();
+        if (ms > 0) await new Promise(resolve => setTimeout(resolve, ms));
+    };
+    for(let i=0;i<count;i++) {
+        await until(i);
+        const bitmap=await createImageBitmap(blob);
+        try { gpu.render(bitmap,opt,null,null,1,.5,.5,true); }
+        finally { bitmap.close(); }
+        if(wave && i%6===0) gpu.meter(plot);
+    }
+    await until(count);
+    if(gpu.gl.isContextLost() || gpu.gl.getError())throw Error('WebGL failed');
+    return graphs;
+}
+function runTrial(count){
+    replay(count).then(graphs=>Trial.done(count, graphs));
+}
+replay(30).then(()=>Trial.ready());
+</script>

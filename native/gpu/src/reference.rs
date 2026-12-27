@@ -2,7 +2,7 @@
 use half::f16;
 
 /// Uniform layout must match monitor.wgsl. The display rate is independent of the look.
-#[derive(bytemuck::Pod, bytemuck::Zeroable, Debug, Clone, Copy)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Settings {
     /// 0 = source / still photo, 1 = soft, 2 = linear, 3 = calibrated Resolve.

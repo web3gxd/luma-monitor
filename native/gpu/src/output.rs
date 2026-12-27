@@ -101,6 +101,10 @@ impl<'w> Output<'w> {
         }
     }
 
+    pub fn format(&self) -> TextureFormat {
+        self.config.format
+    }
+
     pub fn active(&self) -> bool {
         self.viewport.is_some()
     }
@@ -155,12 +159,22 @@ pub struct Frame<'a> {
 
 impl Frame<'_> {
     pub fn draw(&self, encoder: &mut CommandEncoder, monitor: &Monitor, slot: usize) {
+        self.draw_with(encoder, monitor, slot, |_| {});
+    }
+
+    pub(super) fn draw_with(
+        &self,
+        encoder: &mut CommandEncoder,
+        monitor: &Monitor,
+        slot: usize,
+        overlay: impl FnOnce(&mut RenderPass<'_>),
+    ) {
         let target = self.swap.texture.create_view(&Default::default());
         if let Some(fit) = self.fit {
             monitor.draw_slot(encoder, self.source, slot, None);
-            fit.blit(encoder, &target, self.viewport);
+            fit.blit(encoder, &target, self.viewport, overlay);
         } else {
-            monitor.draw_slot(encoder, &target, slot, None);
+            monitor.draw_with(encoder, &target, slot, None, overlay);
         }
     }
 
@@ -173,13 +187,13 @@ impl Frame<'_> {
     }
 }
 
-struct Fit {
+pub(super) struct Fit {
     pipeline: RenderPipeline,
     group: BindGroup,
 }
 
 impl Fit {
-    fn new(device: &Device, format: TextureFormat, source: &TextureView) -> Self {
+    pub(super) fn new(device: &Device, format: TextureFormat, source: &TextureView) -> Self {
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -224,7 +238,13 @@ impl Fit {
         Self { pipeline, group }
     }
 
-    fn blit(&self, encoder: &mut CommandEncoder, target: &TextureView, area: Viewport) {
+    fn blit(
+        &self,
+        encoder: &mut CommandEncoder,
+        target: &TextureView,
+        area: Viewport,
+        overlay: impl FnOnce(&mut RenderPass<'_>),
+    ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("letterbox"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -238,6 +258,11 @@ impl Fit {
             })],
             ..Default::default()
         });
+        self.draw(&mut pass, area);
+        overlay(&mut pass);
+    }
+
+    pub(super) fn draw(&self, pass: &mut RenderPass<'_>, area: Viewport) {
         pass.set_viewport(
             area.x as f32,
             area.y as f32,

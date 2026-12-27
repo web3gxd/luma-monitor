@@ -16,6 +16,8 @@ final class NativeDisplay {
     static native void resize(long generation, int width, int height);
     static native void detach(long generation);
     static native void configure(int[] options);
+    static native void waveform(long generation, byte[] grid, int[] rectangle, int hz);
+    static native int updates();
 
     // Reuse a single writable direct buffer. Neither the array nor an RGB
     // bitmap is passed back to the JVM. Never share it with a concurrent writer.

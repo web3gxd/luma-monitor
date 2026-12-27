@@ -34,7 +34,13 @@ pub fn acquire<'a>(out: &'a mut Output<'_>, device: &Device) -> Result<Frame<'a>
         .ok_or_else(|| "test surface suspended".into())
 }
 
-fn compare(scene: &Scene<'_>, source: &[u8], pixels: &[u8], size: [u32; 2]) -> Result<u8> {
+fn compare(
+    scene: &Scene<'_>,
+    source: &[u8],
+    pixels: &[u8],
+    size: [u32; 2],
+    panel: Option<Viewport>,
+) -> Result<u8> {
     let [width, height] = size;
     let [w, h] = [scene.input.width(), scene.input.height()];
     let rect =
@@ -49,6 +55,12 @@ fn compare(scene: &Scene<'_>, source: &[u8], pixels: &[u8], size: [u32; 2]) -> R
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let mut max = 0;
     for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if panel.is_some_and(|p| {
+            (i as u32 % width).wrapping_sub(p.x) < p.width
+                && (i as u32 / width).wrapping_sub(p.y) < p.height
+        }) {
+            continue;
+        }
         let x = (i as u32 % width).wrapping_sub(rect.x);
         let y = (i as u32 / width).wrapping_sub(rect.y);
         if x >= rect.width || y >= rect.height {
@@ -161,7 +173,7 @@ pub fn check(scene: &Scene<'_>, settings: &Settings) -> Result<()> {
             // Build the reference only after the actual surface submission. A missing
             // monitor pass must not be masked by a prefilled source for the fit pass.
             let source = scene.capture(&options)?;
-            let error = compare(scene, &source, &pixels, size)?;
+            let error = compare(scene, &source, &pixels, size, None)?;
             println!(
                 "surface={w}x{h} format={format:?} direct={direct} flip={flip} sample={side} max={error}"
             );
@@ -173,6 +185,7 @@ pub fn check(scene: &Scene<'_>, settings: &Settings) -> Result<()> {
     println!("PASS {verified} presented frames, resize, suspend, rebind, orientation and RGB");
     Ok(())
 }
+
 /// Test the public decoder-to-window API independently of the CLI profiler.
 pub fn check_player(scene: &Scene<'_>, rgb: &[u8], jpeg: &mut [u8]) -> Result<()> {
     use luma_render::player::{Player, Status};
@@ -212,11 +225,108 @@ pub fn check_player(scene: &Scene<'_>, rgb: &[u8], jpeg: &mut [u8]) -> Result<()
                 return Err("player did not present a fresh JPEG".into());
             }
             if let Some(pixels) = sink.consume(true)? {
-                compare(scene, &scene.capture(&settings)?, &pixels, destination)?;
+                compare(
+                    scene,
+                    &scene.capture(&settings)?,
+                    &pixels,
+                    destination,
+                    None,
+                )?;
             }
             lab.wait()?;
         }
+        let area = Viewport {
+            x: 12,
+            y: 14,
+            width: 520,
+            height: 210,
+        };
+        let grid = [12u8, 14, 15, 255].repeat(520 * 210);
+        player.waveform(&output, area, &grid, 1)?;
+        let started = std::time::Instant::now();
+        for active in [true, false] {
+            if !active {
+                player.waveform(&output, area, &[], 0)?;
+            }
+            let settings = Settings {
+                profile: 3,
+                sensitivity: 61,
+                ..Default::default()
+            };
+            player.configure(&settings);
+            if player.present(&mut output, jpeg)? != Status::Presented
+                || player.waveform_updates() != u32::from(active)
+            {
+                return Err("waveform activation failed".into());
+            }
+            if let Some(pixels) = sink.consume(true)? {
+                if active {
+                    let source = scene.capture(&Settings {
+                        profile: 3,
+                        ..Default::default()
+                    })?;
+                    verify_wave(&source, &pixels, w, area)?;
+                }
+                compare(
+                    scene,
+                    &scene.capture(&settings)?,
+                    &pixels,
+                    destination,
+                    active.then_some(area),
+                )?;
+            }
+            lab.wait()?;
+            if active {
+                // Screen assists and mirror must not force another graph sample.
+                let visible = Settings {
+                    flip: 1,
+                    peak_color: 2,
+                    ..settings
+                };
+                player.configure(&visible);
+                player.configure(&visible);
+                if player.present(&mut output, jpeg)? != Status::Presented {
+                    return Err("assist change blocked preview".into());
+                }
+                sink.consume(false)?;
+                lab.wait()?;
+                if started.elapsed().as_millis() < 1000 && player.waveform_updates() != 1 {
+                    return Err("display-only change triggered extra metering".into());
+                }
+            }
+        }
     }
-    println!("PASS native player JPEG, invalid input, suspend, 4 surfaces and 12 frames");
+    println!(
+        "PASS native player JPEG, invalid input, suspend, 4 surfaces and 24 frames including waveform"
+    );
+    Ok(())
+}
+fn verify_wave(source: &[u8], pixels: &[u8], width: u32, area: Viewport) -> Result<()> {
+    use luma_render::scopes::{HEIGHT, HIST_BINS, WIDTH, reference};
+    let bins = reference(source, 1024, 576, &[], &Settings::default());
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let bin = HIST_BINS + y * WIDTH + x;
+            let density = if x < 480 && (7..205).contains(&y) {
+                bins[bin].min(255) + bins[bin - WIDTH].min(255)
+            } else {
+                0
+            };
+            let index = ((y + area.y as usize) * width as usize + x + area.x as usize) * 4;
+            for (i, (base, tint)) in [(12., 28.), (14., 48.), (15., 41.), (255., 0.)]
+                .into_iter()
+                .enumerate()
+            {
+                let expected = (base + tint * density as f32 / 32.).round_ties_even() as u8;
+                if pixels[index + i].abs_diff(expected) > 1 {
+                    return Err(format!(
+                        "waveform mismatch at {x},{y},{i}: {} vs {expected}",
+                        pixels[index + i]
+                    )
+                    .into());
+                }
+            }
+        }
+    }
     Ok(())
 }
