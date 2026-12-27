@@ -142,6 +142,7 @@ def check_held_keys(page, caption, thumbs):
         const test=window.held={decodes:0,restore:()=>{Image.prototype.decode=original;}};
         Image.prototype.decode=async function(){
             if(++test.decodes===1)await new Promise(r=>test.finish=r);
+            if(test.holdNext&&test.decodes===2)await new Promise(r=>test.release=r);
             await original.call(this);
             test.finished=true;
         };
@@ -182,6 +183,23 @@ def check_held_keys(page, caption, thumbs):
     expect(page.locator("#pIndex")).to_have_text("1 / 1")
     expect(caption).to_contain_text("DSC00010.JPG")
     page.select_option("#pFilter", "all")
+    # While an intermediate 24 MP image is on screen, leave the old roll
+    # inactive. Only the settled frame may trigger work on its neighbours.
+    page.wait_for_function("[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
+    start = len(thumbs)
+    page.evaluate("held.decodes=0;delete held.finish;held.holdNext=true")
+    page.keyboard.press("ArrowRight")
+    page.wait_for_function("!!held.finish")
+    page.evaluate("held.move('ArrowRight',11);held.finish()")
+    page.wait_for_function("!!held.release")
+    expect(caption).to_contain_text("DSC00011.JPG")
+    assert page.evaluate("document.querySelector('.roll').inert"), "Busy roll is clickable"
+    assert not page.locator(".roll button.active").count()
+    assert len(thumbs) == start, "Intermediate frame requested new thumbnails"
+    page.evaluate("held.release()")
+    expect(caption).to_contain_text("DSC00022.JPG")
+    expect(page.locator(".roll button.active")).to_have_attribute("title", "DSC00022.JPG")
+    assert not page.evaluate("document.querySelector('.roll').inert")
     page.evaluate("held.restore()")
     page.keyboard.press("l")
     page.keyboard.press("ArrowLeft")

@@ -9,6 +9,7 @@ from pathlib import Path
 from struct import pack
 
 import desktop_smoke
+from endurance import desktop_process
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 from reconnect_smoke import until
@@ -28,10 +29,11 @@ def fixtures(path, count):
 
 
 OBSERVER = """()=>{
-    const s = window.lumaBurst={fails:[],count:0,active:0,peak:0,queries:0,sets:0,ms:[],last:0};
+    const s = window.lumaBurst={fails:[],count:0,active:0,peak:0,queries:0,thumbs:0,sets:0,ms:[],last:0};
     const decode=Image.prototype.decode,send=window.fetch;
     window.fetch=function(url,...args){
         if(String(url).includes('/photos?image:'))s.queries++;
+        if(String(url).includes('/photos?thumb:'))s.thumbs++;
         return send.call(this,url,...args);
     };
     Image.prototype.decode=async function(){
@@ -66,7 +68,26 @@ def check(page, url, steps, delay, repetitions):
         page,
         "[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)",
     )
+    process = desktop_process()
+
+    def cpu_ms():
+        if not process:
+            return {}
+        import psutil
+
+        values = {}
+        # Only the processes in this test's subtree. Never count unrelated
+        # instances of Chromium or LUMA open on the same laptop.
+        for child in psutil.Process().children(recursive=True):
+            try:
+                cpu = child.cpu_times()
+                values[child.pid] = (cpu.user + cpu.system) * 1000
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return values
+
     for turn in range(repetitions):
+        before = cpu_ms()
         direction = "ArrowLeft" if turn % 2 == 0 else "ArrowRight"
         name = "S000.JPG" if turn % 2 == 0 else f"S{steps:03}.JPG"
         page.evaluate(OBSERVER)
@@ -100,14 +121,24 @@ def check(page, url, steps, delay, repetitions):
         }""")
         q, d, peak, sets, last, total, ms, fails = data
         assert peak == 1 and not fails, (peak, fails)
-        print(
-            f"turn={turn} steps={steps} requests={q} decodes={d} peak={peak} visible={sets} final_ms={last:.1f} full_ms={total:.1f} median_decode_ms={statistics.median(ms):.1f}",
-            flush=True,
-        )
         expect(caption).to_contain_text(name)
+        expect(page.locator(".roll button.active")).to_have_attribute("title", name)
         until(
             page,
             "[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)",
+        )
+        requests = page.evaluate("lumaBurst.thumbs")
+        after = cpu_ms()
+        cpu = ""
+        if process and process.pid in before and process.pid in after:
+            exe_cost = after[process.pid] - before[process.pid]
+            total_cost = sum(after[p] - before[p] for p in before.keys() & after.keys())
+            cpu = f" exe_cpu_ms={exe_cost:.1f} subtree_cpu_ms={total_cost:.1f}"
+        print(
+            f"turn={turn} steps={steps} requests={q} decodes={d} peak={peak} visible={sets} "
+            f"final_ms={last:.1f} full_ms={total:.1f} median_decode_ms={statistics.median(ms):.1f} "
+            f"thumbs={requests}{cpu}",
+            flush=True,
         )
         assert not errors, errors
         expect(page.locator("#pNotice")).to_be_hidden()

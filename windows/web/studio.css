@@ -44,6 +44,7 @@ body.studio #toast{bottom:22%}
 #pScopes canvas{display:block;width:100%;height:clamp(54px,9vh,115px);margin:4px 0;opacity:.86}
 #pStrip{display:flex;align-items:center;gap:4px}
 #pStrip .roll{gap:4px}
+#pStrip .roll[inert]{opacity:.35}
 #pStrip .roll button{position:relative;overflow:hidden;width:clamp(54px,5.3vw,96px);height:clamp(36px,3.54vw,64px);padding:0;background:#252629;border:2px solid transparent;border-radius:5px}
 #pStrip .roll button.active{border-color:var(--lime)}
 #pStrip img,#pStrip canvas{height:100%;width:100%;object-fit:cover}

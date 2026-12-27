@@ -147,15 +147,7 @@ function releaseThumbnail(id){
     button.remove();
     thumbnails.delete(id);
 }
-function renderRoll(){
-    if(document.hidden)return;
-    const list=filtered(),pos=list.findIndex(i=>i.id===selected);
-    $('pStrip').hidden=!items.length;
-    $('pRate').hidden=!items.length;
-    $('pZoom').hidden=!review;
-    $('pIndex').textContent=(pos<0?'–':pos+1)+' / '+list.length;
-    $('pNext').disabled=!list.length||pos===list.length-1;
-    $('pPrev').disabled=!list.length||pos===0;
+function renderThumbnails(list,pos){
     const n=online&&innerWidth<1400?5:7;
     const start=Math.max(0,Math.min(list.length-n,(pos<0?list.length:pos)-Math.floor(n/2)));
     const visible=clean?[]:list.slice(start,start+n);
@@ -198,6 +190,21 @@ function renderRoll(){
     }
     // Two strips of small previews, never a cache of full-resolution captures.
     while(thumbnails.size>14)releaseThumbnail(thumbnails.keys().next().value);
+}
+function renderRoll(scanning=false){
+    if(document.hidden)return;
+    const list=filtered(),pos=list.findIndex(i=>i.id===selected);
+    $('pStrip').hidden=!items.length;
+    $('pRate').hidden=!items.length;
+    $('pZoom').hidden=!review;
+    $('pIndex').textContent=(pos<0?'–':pos+1)+' / '+list.length;
+    $('pNext').disabled=!list.length||pos===list.length-1;
+    $('pPrev').disabled=!list.length||pos===0;
+    // A held arrow can cross dozens of 24 MP files before a decode finishes.
+    // Keep the strip's width steady, but never mark a stale frame as selected.
+    roll.inert=scanning&&!clean;
+    if(roll.inert)roll.querySelector('.active')?.classList.remove('active');
+    else renderThumbnails(list,pos);
     const active=current(),m=active&&mark(active);
     for(const [id,p] of [['pPick',1],['pReset',0],['pReject',-1]]){
         pressed(id,review&&m?.pick===p);
@@ -330,10 +337,11 @@ async function openShot(shot,automatic=false){
         objectUrl=url;url=null;review=true;selected=shot.id;
         pauseLive();
         $('pPhoto').hidden=false;
-        position();renderRoll();
+        const scanning=!!opening.pending&&opening.pending!==shot.id;
+        position();renderRoll(scanning);
         // Expensive full-image overlays only belong to the settled frame.
         // Never show a previous mask or histogram on a new photograph.
-        if(opening.pending&&opening.pending!==shot.id){
+        if(scanning){
             mask.hidden=true;$('pScopes').hidden=true;
         }else redraw();
         if(automatic)autoReturn();
@@ -347,7 +355,7 @@ async function openShot(shot,automatic=false){
             if(pending&&pending!==shot.id){
                 const target=filtered().find(i=>i.id===pending);
                 if(target)openShot(target);
-                else if(review)redraw();
+                else if(review){renderRoll();redraw();}
             }
         }
     }
