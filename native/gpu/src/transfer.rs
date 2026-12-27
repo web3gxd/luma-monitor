@@ -39,6 +39,10 @@ fn next_preview(camera: &mut Session, index: u32) -> Result<&mut [u8]> {
         .preview(true)
         .map_err(|e| format!("preview: {e:?}"))?
         .ok_or("missing JPEG")?;
+    check_sequence(packet, index)
+}
+
+fn check_sequence(packet: &mut [u8], index: u32) -> Result<&mut [u8]> {
     // Check an in-band JPEG COM marker to catch stale or reordered frames.
     if packet.get(..6) != Some(&[255, 216, 255, 254, 0, 6])
         || packet.get(6..10) != Some(&index.to_be_bytes())
@@ -185,7 +189,13 @@ pub fn test(
     let monitor = storage.as_ref().unwrap_or(&scene.monitor);
     let (tx, rx) = sync_channel(2);
     let count = iterations.max(2).next_multiple_of(2);
-    let mode = replay.and_then(|m| m.split(':').next());
+    let mut usb = match replay {
+        Some("usb" | "usb-present" | "usb-fit") => Some(crate::usb_fixture::Fixture::new(jpeg)?),
+        _ => None,
+    };
+    let mode = replay
+        .map(|m| m.split_once(':').map_or(m, |(name, _)| name))
+        .map(|s| s.strip_prefix("usb-").unwrap_or(s));
     let size = match mode {
         Some("present") => Some([w, h]),
         Some("fit") if cfg!(target_os = "android") => Some([2424, 1080]),
@@ -212,7 +222,8 @@ pub fn test(
         })
         .map(open_fixture)
         .transpose()?;
-    let replay = if camera.is_some() || mapped || output.is_some() {
+    let has_transport = camera.is_some() || usb.is_some();
+    let replay = if has_transport || mapped || output.is_some() {
         Some("wave")
     } else {
         replay
@@ -228,7 +239,7 @@ pub fn test(
         let mut missed = 0u32;
         let mut decode = Vec::with_capacity(count as usize);
         let mut submit = Vec::with_capacity(count as usize);
-        let mut network = Vec::with_capacity(if camera.is_some() { count as usize } else { 0 });
+        let mut transfer = Vec::with_capacity(if has_transport { count as usize } else { 0 });
         let mut acquired = Vec::with_capacity(if output.is_some() { count as usize } else { 0 });
         let mut completed = Vec::with_capacity(count as usize);
         let mut scoped = Vec::with_capacity((count / 6 + 1) as usize);
@@ -252,15 +263,16 @@ pub fn test(
                 acquired.push((requested - acquire_start).as_secs_f64() * 1000.);
             }
             let frame = if let Some(session) = camera.as_mut() {
-                let frame = next_preview(session, i)?;
-                if i >= 4 {
-                    network.push(requested.elapsed().as_secs_f64() * 1000.);
-                }
-                frame
+                next_preview(session, i)?
+            } else if let Some(mock) = usb.as_mut() {
+                check_sequence(mock.frame(i)?, i)?
             } else {
                 &mut *jpeg
             };
             let t = Instant::now();
+            if has_transport && i >= 4 {
+                transfer.push((t - requested).as_secs_f64() * 1000.);
+            }
             let index = (i % 2) as usize;
             let slot = staging.as_ref().filter(|_| direct).map(|pair| &pair[index]);
             if let Some(slot) = slot {
@@ -385,7 +397,12 @@ pub fn test(
                 .map_err(|e| format!("close: {e:?}"))?;
             println!(
                 "ptp_frames={count} transport_ms={:.4}",
-                median(&mut network)
+                median(&mut transfer)
+            );
+        } else if usb.is_some() {
+            println!(
+                "usb_replay_frames={count} transport_ms={:.4}",
+                median(&mut transfer)
             );
         }
         if mapped {

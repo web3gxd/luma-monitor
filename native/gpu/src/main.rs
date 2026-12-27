@@ -21,6 +21,8 @@ mod presentation;
 mod reader;
 #[cfg(any(windows, target_os = "android"))]
 mod transfer;
+#[cfg(any(windows, target_os = "android"))]
+mod usb_fixture;
 #[cfg(windows)]
 mod wic;
 
@@ -500,7 +502,7 @@ fn main() -> Result<()> {
     let backend = match args.next().as_deref() {
         Some("dx12") => Backends::DX12,
         Some("vulkan") => Backends::VULKAN,
-        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|direct|surface|present|fit|ptp:port|direct:port|present:port|fit:port]".into()),
+        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|direct|surface|present|fit|ptp:port|direct:port|present:port|fit:port|usb|usb-present|usb-fit]".into()),
     };
     let dir = PathBuf::from(args.next().ok_or("missing fixture directory")?);
     let n = args

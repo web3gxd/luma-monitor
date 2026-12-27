@@ -176,9 +176,10 @@ def power_test(adb, client, work, folder, mode, frames, sync_each):
                 and "mapped=true verified=2 bytes=2359296 mismatch=0" not in report
             )
             or (
-                mode.split(":")[0] in ("present", "fit")
+                mode.split(":")[0].removeprefix("usb-") in ("present", "fit")
                 and f"presented={frames}\n" not in report
             )
+            or (mode.startswith("usb") and f"usb_replay_frames={frames} " not in report)
             or t1 - t0 < sample_ms / 1000 - 0.5
         ):
             raise RuntimeError("Incomplete replay")
@@ -320,7 +321,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--power",
         choices=("clean", "peak", "wave", "copy", "direct", "present", "fit",
-                 "ptp", "ptp-direct", "ptp-present", "ptp-fit"),
+                 "ptp", "ptp-direct", "ptp-present", "ptp-fit",
+                 "usb", "usb-present", "usb-fit"),
         help="Measure the offscreen pipeline at 30 fps. Use 300 to 1020 frames.",
     )
     parser.add_argument(
