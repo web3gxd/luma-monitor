@@ -39,6 +39,7 @@ def check(release, windows_only):
     version = re.search(r'versionName\s*=\s*"([^"]+)"', config)[1]
     launcher = (app / f"app/{NAME}.cfg").read_text(encoding="utf-8").splitlines()
     assert f"java-options=-Djpackage.app-version={version}" in launcher, "Windows version mismatch"
+    assert "java-options=-Xms24m" in launcher, "Unexpected initial heap"
     with ZipFile(release / f"{NAME} Windows.zip") as portable:
         expected = {p.relative_to(release).as_posix(): p for p in app.rglob("*") if p.is_file()}
         members = [i.filename for i in portable.infolist() if not i.is_dir()]

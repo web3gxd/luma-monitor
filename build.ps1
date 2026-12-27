@@ -39,7 +39,7 @@ if ($LASTEXITCODE) { throw "javac failed ($LASTEXITCODE)" }
 & "$jdk\bin\jar.exe" --create --file "$bundle\monitor.jar" -C $classes . -C $PSScriptRoot web -C "$PSScriptRoot\windows" web
 if ($LASTEXITCODE) { throw "jar failed ($LASTEXITCODE)" }
 & "$jdk\bin\jpackage.exe" --type app-image --dest $stage --name $name --app-version 0.4 `
-    --input $bundle --main-jar monitor.jar --main-class dev.luma.monitor.Desktop `
+    --input $bundle --java-options '-Xms24m' --main-jar monitor.jar --main-class dev.luma.monitor.Desktop `
     --add-modules 'java.base,java.desktop,java.prefs,jdk.httpserver'
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$stage\$name\$name.exe")) {
     throw "jpackage failed ($LASTEXITCODE)"
