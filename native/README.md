@@ -5,7 +5,7 @@
 `luma-core` собирается в DLL для Windows x64 и в библиотеку ARM64 для Android. Оба приложения подключаются к одним и тем же функциям через JNI. Java пока управляет окном, USB, обнаружением устройств, параметрами Sony и HTTP-потоком. PTP/IP с командами и событиями ведёт Rust. Если библиотека отсутствует, хост использует прежний транспорт. Для A/B с загруженной библиотекой есть параметр JVM `-Dluma.javaTransport=true`.
 
 - PTP/IP не повторяет команды после тайм-аута. При потере канала событий завершается вся сессия. Закрытие прерывает чтение без ожидания блокировки команды. Для превью разбор границ JPEG возвращает срез данных. JVM получает только JPEG, обычно в повторно используемом массиве.
-- Фото приходит порциями до 256 КиБ в массив точного размера. Путь сохранения видит данные после сверки длины и успешного ответа. Буфер JVM не удерживается закреплённым во время сетевого чтения.
+- Начиная с Preview 4 (ABI 2) PTP/IP принимает фото прямо в переданный через [JNI](https://docs.oracle.com/en/java/javase/17/docs/specs/jni/functions.html#GetDirectBufferAddress) буфер точного размера. WIA и PTP/IP используют одинаковые правила владения. Писатель получает только полностью принятый снимок после успешного ответа камеры. При сбое диска буфер сохраняется до повторной записи. Отключение камеры не разрешает повторное использование занятого буфера. При несовпадении ABI продолжает работать Java, функции просмотра одиночных RAW при этом недоступны.
 - Windows ищет JPEG по смещениям в TIFF. На диск пишутся только отметки XMP и полученные от камеры оригиналы. Просмотр встроенного JPEG не проявляет сенсорный RAW.
 - Для ARM64 сохраняем выравнивание сегментов ELF и несжатой записи APK на 16 КиБ. Упаковка таблиц релокаций использует [теги Android для API 28–29](https://android.googlesource.com/platform/ndk/%2B/ndk-r28-release/docs/BuildSystemMaintainers.md). Программа проверяет наличие совместимой библиотеки при старте.
 
@@ -16,7 +16,9 @@
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
 ./tests/check.ps1 -JavaOnly
-java -ea "-Djava.library.path=$PWD/build/native" "-Dluma.requireNative=true" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
+java -ea "-Djava.library.path=$PWD/build/native" "-Dluma.requireNative=true" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64 8
+java -ea "-Djava.library.path=$PWD/build/native" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.WiaPhotoBenchmark 64
+java -ea "-XX:MaxDirectMemorySize=96m" -cp build/tests dev.luma.monitor.PhotoTest --direct-memory
 java -ea "-Dluma.disableNative=true" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
 ```
 
@@ -69,3 +71,16 @@ python -B tests/device_core.py --serial <устройство> --gpu --iteration
 Имитатор слушает временный порт на 127.0.0.1. На Android тест создаёт временное обратное соединение ADB, которое удаляется по завершении. Из заголовка Sony выбираем область JPEG и передаём её декодеру на время заимствования буфера. Внутри тестового JPEG меняется номер кадра, за ним идут служебные данные с ещё одним маркером конца. Тесты Windows также проверяют намеренное повторение одного кадра. Отслеживание номера относится к имитатору.
 
 В `transport_ms` входит получение текущего кадра, в `gpu_done_ms` входит время от запроса до синхронизации очереди на каждом втором кадре. Экран, драйвер физической USB-камеры, частота матрицы Sony, подключение через точку доступа и задержка человека в измерения не входят. `late` означает выход за отведённый интервал перед очередной отправкой. При перезапуске ADB проверка обрывается и весь прогон нужно повторить.
+
+## Прямой доступ GPU к буферу декодера
+
+Отдельный путь на интегрированных GPU, которые поддерживают [MAPPABLE_PRIMARY_BUFFERS](https://docs.rs/wgpu/31.0.1/wgpu/struct.Features.html#associatedconstant.MAPPABLE_PRIMARY_BUFFERS). WIC или AImageDecoder заполняет один из двух RGBA8-буферов. WGSL извлекает каналы из того же хранилища. Повторная запись возможна только по сигналу завершения работы с буфером. Это убирает явную передачу в текстуру, внутренние перемещения в драйвере здесь не измеряются.
+
+```powershell
+python -B tests/native_stream.py dx12 --iterations 120 --direct
+python -B tests/native_stream.py vulkan --iterations 120 --direct
+python -B tests/device_core.py --serial <устройство> --gpu --iterations 600 --power direct
+python -B tests/device_core.py --serial <устройство> --gpu --iterations 600 --power ptp-direct
+```
+
+Сравниваем с теми же командами без `--direct` на Windows и с `--power wave` или `--power ptp` на Android. Вне замера два разных набора пикселей проходят оба слота. Сверяем картинку, пикинг, зеркалирование, False Color и графики. [Результаты](../PERFORMANCE.md) не дают оснований включать этот путь по умолчанию.
