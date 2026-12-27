@@ -6,35 +6,27 @@ pub const HIST_BINS: usize = 4 * 256;
 pub const WIDTH: usize = 520;
 pub const HEIGHT: usize = 210;
 pub const WORDS: usize = HIST_BINS + WIDTH * HEIGHT;
-const SHADER: &str = concat!(
-    include_str!("monitor.wgsl"),
-    "\n",
-    include_str!("scopes.wgsl")
-);
 
 pub struct Scopes {
     pipeline: wgpu::ComputePipeline,
-    histogram: wgpu::BindGroup,
-    waveform: wgpu::BindGroup,
+    histogram: [wgpu::BindGroup; 2],
+    waveform: [wgpu::BindGroup; 2],
     bins: wgpu::Buffer,
 }
 
 impl Scopes {
-    pub fn new(
+    pub(super) fn new(
         device: &wgpu::Device,
-        frame: &wgpu::TextureView,
+        shader: &wgpu::ShaderModule,
+        input: &crate::Input<'_>,
         lut: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         settings: &wgpu::Buffer,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Graded scopes"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Graded scopes"),
             layout: None,
-            module: &shader,
+            module: shader,
             entry_point: Some("cs_main"),
             compilation_options: Default::default(),
             cache: None,
@@ -47,36 +39,38 @@ impl Scopes {
         });
         let layout = pipeline.get_bind_group_layout(0);
         let bind = |words| {
-            let range = wgpu::BufferBinding {
-                buffer: &bins,
-                offset: 0,
-                size: wgpu::BufferSize::new((words * 4) as u64),
-            };
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Graded scopes"),
-                layout: &layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(frame),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(lut),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(sampler),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: settings.as_entire_binding(),
-                    },
-                    BindGroupEntry {
-                        binding: 4,
-                        resource: BindingResource::Buffer(range),
-                    },
-                ],
+            input.groups(|resource| {
+                let range = wgpu::BufferBinding {
+                    buffer: &bins,
+                    offset: 0,
+                    size: wgpu::BufferSize::new((words * 4) as u64),
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Graded scopes"),
+                    layout: &layout,
+                    entries: &[
+                        BindGroupEntry {
+                            binding: 0,
+                            resource,
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::TextureView(lut),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Sampler(sampler),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: settings.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 4,
+                            resource: BindingResource::Buffer(range),
+                        },
+                    ],
+                })
             })
         };
         Self {
@@ -98,10 +92,20 @@ impl Scopes {
         waveform: bool,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        self.encode_slot(encoder, waveform, 0, timestamp_writes);
+    }
+
+    pub fn encode_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        waveform: bool,
+        slot: usize,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let (binding, words) = if waveform {
-            (&self.waveform, WORDS)
+            (&self.waveform[slot], WORDS)
         } else {
-            (&self.histogram, HIST_BINS)
+            (&self.histogram[slot], HIST_BINS)
         };
         encoder.clear_buffer(&self.bins, 0, Some((words * 4) as u64));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -168,17 +172,20 @@ mod tests {
             self,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        let module = naga::front::wgsl::parse_str(SHADER)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap();
-        let cs = module
-            .entry_points
-            .iter()
-            .find(|e| e.name == "cs_main")
-            .unwrap();
-        assert_eq!(cs.workgroup_size, [16, 8, 1]);
+        for size in [None, Some((1024, 576)), Some((1280, 720))] {
+            let shader = crate::shader_source(size);
+            let module = naga::front::wgsl::parse_str(&shader)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            let cs = module
+                .entry_points
+                .iter()
+                .find(|e| e.name == "cs_main")
+                .unwrap();
+            assert_eq!(cs.workgroup_size, [16, 8, 1]);
+        }
     }
 
     #[test]

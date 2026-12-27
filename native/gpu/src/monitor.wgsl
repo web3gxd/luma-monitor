@@ -11,7 +11,6 @@ struct Settings {
     flip: u32,
 }
 
-@group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var lut: texture_3d<f32>;
 @group(0) @binding(2) var lut_sampler: sampler;
 @group(0) @binding(3) var<uniform> s: Settings;
@@ -23,7 +22,7 @@ fn vs_main(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {
 }
 
 fn grade(p: vec2u) -> vec3f {
-    let rgb = textureLoad(frame, p, 0).rgb;
+    let rgb = sample_rgb(p);
     if s.profile == 0u {
         return rgb;
     }
@@ -61,7 +60,7 @@ fn palette(code: u32) -> vec3f {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let size = textureDimensions(frame);
+    let size = source_size();
     let screen = vec2u(pos.xy);
     let p = vec2u(select(screen.x, size.x - 1u - screen.x, s.flip != 0u), screen.y);
     let src = grade(p);

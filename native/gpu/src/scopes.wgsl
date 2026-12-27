@@ -4,7 +4,7 @@
 
 @compute @workgroup_size(16, 8)
 fn cs_main(@builtin(global_invocation_id) id: vec3u) {
-    let p = ((id.xy * 2u + vec2u(1)) * textureDimensions(frame)) / vec2u(512, 288);
+    let p = ((id.xy * 2u + vec2u(1)) * source_size()) / vec2u(512, 288);
     let rgb = vec3u(round(grade(p) * 255.0));
     let y = (13933u * rgb.r + 46871u * rgb.g + 4732u * rgb.b + 32768u) >> 16u;
     atomicAdd(&bins[rgb.r], 1u);

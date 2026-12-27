@@ -87,11 +87,13 @@ def fixture(folder, frames, adb=None, *, stale=False):
     print(f"PASS {Camera.sent} PTP/IP previews, one session, no camera controls")
 
 
-def desktop(folder, backend, frames):
+def desktop(folder, backend, frames, direct):
     native_frames.prepare(folder)
     exe = ROOT / "native/gpu/target/release/luma-render.exe"
     for stale in (False, True):
         with fixture(folder, frames, stale=stale) as mode:
+            if direct:
+                mode = mode.replace("ptp:", "direct:", 1)
             result = subprocess.run(
                 [exe, backend, folder, str(frames), mode],
                 check=False,
@@ -110,14 +112,20 @@ def desktop(folder, backend, frames):
                 print(result.stdout.strip())
                 result.check_returncode()
                 assert f"ptp_frames={frames} " in result.stdout
+                if direct:
+                    assert "mapped=true verified=2 bytes=2359296 mismatch=0" in result.stdout
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("dx12", "vulkan"))
     parser.add_argument("--iterations", type=int, default=120)
+    parser.add_argument(
+        "--direct", action="store_true",
+        help="Decode into GPU-visible buffers on an integrated GPU",
+    )
     args = parser.parse_args()
     if not __debug__ or not 4 <= args.iterations <= 1024 or args.iterations % 2:
         parser.error("Use assertions and an even number of frames in [4, 1024]")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
-        desktop(Path(directory), args.backend, args.iterations)
+        desktop(Path(directory), args.backend, args.iterations, args.direct)

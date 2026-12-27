@@ -36,7 +36,7 @@ struct Lab {
 }
 
 impl Lab {
-    async fn init(backend: Backends) -> Result<Self> {
+    async fn init(backend: Backends, mapped: bool) -> Result<Self> {
         let instance = Instance::new(InstanceDescriptor {
             backends: backend,
             ..InstanceDescriptor::new_without_display_handle()
@@ -51,7 +51,20 @@ impl Lab {
         if info.device_type == DeviceType::Cpu {
             return Err("software adapter cannot be used for GPU measurements".into());
         }
-        let features = adapter.features() & Features::TIMESTAMP_QUERY;
+        let mut features = adapter.features() & Features::TIMESTAMP_QUERY;
+        if mapped {
+            if info.device_type != DeviceType::IntegratedGpu
+                || !adapter
+                    .features()
+                    .contains(Features::MAPPABLE_PRIMARY_BUFFERS)
+            {
+                return Err(
+                    "Direct decoding requires an integrated GPU with mappable primary buffers"
+                        .into(),
+                );
+            }
+            features |= Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 required_features: features,
@@ -62,12 +75,12 @@ impl Lab {
             "adapter={:?} name={} timestamps={}",
             info.backend,
             info.name,
-            !features.is_empty()
+            features.contains(Features::TIMESTAMP_QUERY)
         );
         Ok(Self {
             device,
             queue,
-            timing: !features.is_empty(),
+            timing: features.contains(Features::TIMESTAMP_QUERY),
         })
     }
 
@@ -172,13 +185,16 @@ impl<'a> Scene<'a> {
     }
 
     fn capture(&self, s: &Settings) -> Result<Vec<u8>> {
+        self.capture_slot(&self.monitor, 0, s)
+    }
+    fn capture_slot(&self, monitor: &Monitor, slot: usize, s: &Settings) -> Result<Vec<u8>> {
         let stage = self.lab.buffer(
             self.source.len() as u64,
             BufferUsages::COPY_DST | BufferUsages::MAP_READ,
         );
-        self.monitor.configure(&self.lab.queue, s);
+        monitor.configure(&self.lab.queue, s);
         let mut encoder = self.lab.device.create_command_encoder(&Default::default());
-        self.monitor.draw(&mut encoder, &self.view, None);
+        monitor.draw_slot(&mut encoder, &self.view, slot, None);
         encoder.copy_texture_to_buffer(
             self.target.as_image_copy(),
             TexelCopyBufferInfo {
@@ -228,6 +244,15 @@ impl<'a> Scene<'a> {
     }
 
     fn check_scope(&self, picture: &[u8], wave: bool) -> Result<()> {
+        self.check_scope_slot(&self.monitor, 0, picture, wave)
+    }
+    fn check_scope_slot(
+        &self,
+        monitor: &Monitor,
+        slot: usize,
+        picture: &[u8],
+        wave: bool,
+    ) -> Result<()> {
         let expected = scopes::reference(
             picture,
             self.input.width(),
@@ -245,8 +270,8 @@ impl<'a> Scene<'a> {
             BufferUsages::COPY_DST | BufferUsages::MAP_READ,
         );
         let mut encoder = self.lab.device.create_command_encoder(&Default::default());
-        self.monitor.scopes.encode(&mut encoder, wave);
-        encoder.copy_buffer_to_buffer(self.monitor.scopes.buffer(), 0, &stage, 0, stage.size());
+        monitor.scopes.encode_slot(&mut encoder, wave, slot, None);
+        encoder.copy_buffer_to_buffer(monitor.scopes.buffer(), 0, &stage, 0, stage.size());
         let data = self.lab.read(encoder, &stage)?;
         let actual: Vec<u32> = data
             .as_chunks::<4>()
@@ -388,6 +413,7 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
         let options = if mode == "clean" { &grade } else { &peak };
         return transfer::test(
             &scene,
+            &rgb,
             &mut fs::read(dir.join("frame.jpg"))?,
             options,
             n,
@@ -438,6 +464,7 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
         #[cfg(any(windows, target_os = "android"))]
         transfer::test(
             &scene,
+            &rgb,
             &mut fs::read(dir.join("frame.jpg"))?,
             &peak,
             n,
@@ -452,7 +479,7 @@ fn main() -> Result<()> {
     let backend = match args.next().as_deref() {
         Some("dx12") => Backends::DX12,
         Some("vulkan") => Backends::VULKAN,
-        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|ptp:port]".into()),
+        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|direct|ptp:port|direct:port]".into()),
     };
     let dir = PathBuf::from(args.next().ok_or("missing fixture directory")?);
     let n = args
@@ -464,8 +491,11 @@ fn main() -> Result<()> {
         return Err("too many iterations".into());
     }
     let replay = args.next();
+    let mapped = replay
+        .as_deref()
+        .is_some_and(|m| m == "direct" || m.starts_with("direct:"));
     run(
-        &pollster::block_on(Lab::init(backend))?,
+        &pollster::block_on(Lab::init(backend, mapped))?,
         &dir,
         n,
         replay.as_deref(),

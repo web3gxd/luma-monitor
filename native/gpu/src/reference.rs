@@ -205,7 +205,7 @@ mod tests {
             self,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        let shader = include_str!("monitor.wgsl");
+        let shader = &crate::shader_source(None);
         let module = naga::front::wgsl::parse_str(shader).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(shader));
         });

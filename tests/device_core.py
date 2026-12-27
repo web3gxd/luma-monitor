@@ -148,6 +148,10 @@ def power_test(adb, client, work, folder, mode, frames):
         if (
             proc.returncode
             or f"replay_frames={frames} " not in report
+            or (
+                mode.startswith("direct")
+                and "mapped=true verified=2 bytes=2359296 mismatch=0" not in report
+            )
             or t1 - t0 < sample_ms / 1000 - 0.5
         ):
             raise RuntimeError("Incomplete replay")
@@ -155,7 +159,7 @@ def power_test(adb, client, work, folder, mode, frames):
         print(
             json.dumps(
                 dict(
-                    profile=mode.split(":")[0],
+                    profile="ptp-direct" if mode.startswith("direct:") else mode.split(":")[0],
                     cores=round((c1 - c0) / ticks / (t1 - t0), 4),
                     battery_begin_C=before,
                     battery_end_C=temperature(),
@@ -205,10 +209,11 @@ def run(args, work):
             adb("shell", "chmod", "500" if file.name == "luma-render" else "400", dest)
         if args.power:
             mode = args.power
-            if mode == "ptp":
+            if mode in ("ptp", "ptp-direct"):
                 from native_stream import fixture
 
-                mode = cleanup.enter_context(fixture(work, args.iterations, adb))
+                stream = cleanup.enter_context(fixture(work, args.iterations, adb))
+                mode = stream if mode == "ptp" else stream.replace("ptp:", "direct:", 1)
             power_test(adb, client, work, directory, mode, args.iterations)
         elif args.gpu:
             result = directory + "/graded.rgba"
@@ -257,7 +262,7 @@ if __name__ == "__main__":
     parser.add_argument("--iterations", type=int, default=48)
     parser.add_argument(
         "--power",
-        choices=("clean", "peak", "wave", "copy", "ptp"),
+        choices=("clean", "peak", "wave", "copy", "direct", "ptp", "ptp-direct"),
         help="Measure the offscreen pipeline at 30 fps. Use 300 to 1020 frames.",
     )
     parser.add_argument(

@@ -1,6 +1,6 @@
 //! Compare the existing extra RGBA upload with decoding into two recycled staging buffers.
 //! Only the benchmark waits after each pair. The monitor shader has no synchronous readback.
-use super::{Result, Scene};
+use super::{Monitor, Result, Scene};
 #[cfg(target_os = "android")]
 use crate::android::Decoder;
 use crate::reference::Settings;
@@ -52,8 +52,72 @@ fn median(data: &mut [f64]) -> f64 {
     data[data.len() / 2]
 }
 
+// Readbacks are outside the timed section. Keep the two buffers distinct for
+// the last check: replaying a single JPEG alone cannot detect a stale binding.
+fn check_mapped(
+    scene: &Scene,
+    monitor: &Monitor,
+    slots: &[Buffer; 2],
+    rgba: &mut [u8],
+    options: &Settings,
+) -> Result<()> {
+    for slot in 0..2 {
+        if scene.capture_slot(monitor, slot, &Settings::default())? != rgba {
+            return Err("mapped JPEG changed channel values".into());
+        }
+    }
+    let (tx, rx) = sync_channel(1);
+    slots[1].map_async(MapMode::Write, .., move |r| {
+        let _ = tx.send(r);
+    });
+    scene.lab.wait()?;
+    rx.try_recv()??;
+    // Probe both slots against a conventional RGBA texture. The second uses
+    // different colours so a wrong image or histogram binding is observable.
+    for slot in 0..2 {
+        if slot == 1 {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                p[1] = 255 - p[1];
+            }
+            slots[1].get_mapped_range_mut(..)?.copy_from_slice(rgba);
+            slots[1].unmap();
+        }
+        scene.lab.queue.write_texture(
+            scene.input.as_image_copy(),
+            rgba,
+            scene.layout,
+            scene.input.size(),
+        );
+        for s in [
+            Settings {
+                profile: 3,
+                ..Default::default()
+            },
+            *options,
+            Settings {
+                flip: 1,
+                false_color: 1,
+                ..Default::default()
+            },
+        ] {
+            let picture = scene.capture_slot(monitor, slot, &s)?;
+            if picture != scene.capture(&s)? {
+                return Err("mapped overlays differ from texture".into());
+            }
+            if s.sensitivity == 0 && s.profile == 3 {
+                scene.check_scope_slot(monitor, slot, &picture, false)?;
+                scene.check_scope_slot(monitor, slot, &picture, true)?;
+            }
+        }
+    }
+    println!("mapped=true verified=2 bytes={} mismatch=0", rgba.len());
+    Ok(())
+}
+
 pub fn test(
     scene: &Scene,
+    rgb: &[u8],
     jpeg: &mut [u8],
     options: &Settings,
     iterations: u32,
@@ -84,21 +148,43 @@ pub fn test(
     if !rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255) || mae > 3.0 {
         return Err("unexpected JPEG colour channels".into());
     }
+    let mapped = lab
+        .device
+        .features()
+        .contains(Features::MAPPABLE_PRIMARY_BUFFERS);
     let staging = [0, 1].map(|_| {
         lab.device.create_buffer(&BufferDescriptor {
             label: Some("JPEG staging"),
             size,
-            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            usage: BufferUsages::MAP_WRITE
+                | if mapped {
+                    BufferUsages::STORAGE
+                } else {
+                    BufferUsages::COPY_SRC
+                },
             mapped_at_creation: true,
         })
     });
+    let storage = if mapped {
+        Some(Monitor::from_mapped(
+            &lab.device,
+            &lab.queue,
+            &staging,
+            w,
+            h,
+            rgb,
+        )?)
+    } else {
+        None
+    };
+    let monitor = storage.as_ref().unwrap_or(&scene.monitor);
     let (tx, rx) = sync_channel(2);
     let count = iterations.max(2).next_multiple_of(2);
     let mut camera = replay
-        .and_then(|m| m.strip_prefix("ptp:"))
+        .and_then(|m| m.strip_prefix("ptp:").or_else(|| m.strip_prefix("direct:")))
         .map(open_fixture)
         .transpose()?;
-    let replay = if camera.is_some() {
+    let replay = if camera.is_some() || mapped {
         Some("wave")
     } else {
         replay
@@ -116,7 +202,7 @@ pub fn test(
         let mut submit = Vec::with_capacity(count as usize);
         let mut network = Vec::with_capacity(if camera.is_some() { count as usize } else { 0 });
         let mut completed = Vec::with_capacity(network.capacity() / 2);
-        scene.monitor.configure(&lab.queue, options);
+        monitor.configure(&lab.queue, options);
         let mut start = Instant::now();
         for i in 0..count + 4 {
             if i == 4 {
@@ -137,7 +223,8 @@ pub fn test(
                 &mut *jpeg
             };
             let t = Instant::now();
-            let slot = &staging[(i % 2) as usize];
+            let index = (i % 2) as usize;
+            let slot = &staging[index];
             if direct {
                 let mut mapped = slot.get_mapped_range_mut(..)?;
                 decoder.decode(frame, w, h, mapped.slice(..))?;
@@ -148,7 +235,7 @@ pub fn test(
             }
             let decoded = Instant::now();
             let mut encoder = lab.device.create_command_encoder(&Default::default());
-            if direct {
+            if direct && !mapped {
                 encoder.copy_buffer_to_texture(
                     TexelCopyBufferInfo {
                         buffer: slot,
@@ -157,7 +244,7 @@ pub fn test(
                     scene.input.as_image_copy(),
                     scene.input.size(),
                 );
-            } else {
+            } else if !direct {
                 lab.queue.write_texture(
                     scene.input.as_image_copy(),
                     &rgba,
@@ -165,12 +252,15 @@ pub fn test(
                     scene.input.size(),
                 );
             }
-            scene.monitor.draw(&mut encoder, &scene.view, None);
+            monitor.draw_slot(&mut encoder, &scene.view, index, None);
             if with_wave && i % 6 == 0 {
-                scene.monitor.scopes.encode(&mut encoder, true);
+                monitor.scopes.encode_slot(&mut encoder, true, index, None);
             }
             lab.queue.submit([encoder.finish()]);
-            if direct {
+            // Do not remap an in-flight buffer. Keep the last pair on the GPU
+            // until both slots have been checked against the reference.
+            let recycle = direct && (!mapped || i < count + 2);
+            if recycle {
                 let tx = tx.clone();
                 slot.map_async(MapMode::Write, .., move |r| {
                     let _ = tx.send(r);
@@ -182,7 +272,7 @@ pub fn test(
             }
             if i % 2 == 1 {
                 lab.wait()?;
-                if direct {
+                if recycle {
                     rx.try_recv()??;
                     rx.try_recv()??;
                 }
@@ -223,7 +313,9 @@ pub fn test(
                 completed[completed.len() * 95 / 100]
             );
         }
-        if scene.capture(&Settings::default())? != rgba {
+        if mapped {
+            check_mapped(scene, monitor, &staging, &mut rgba, options)?;
+        } else if scene.capture(&Settings::default())? != rgba {
             return Err("JPEG staging changed frame bytes".into());
         }
     }
