@@ -87,6 +87,7 @@ public final class MonitorTest {
         int dest = 1, recording = 0, touch = 1, shots = 10, frameError, rejectedRequests;
         boolean closed, detached;
         byte[] image;
+        Runnable onStatus, onWrite;
 
         private byte[] properties() {
             ByteBuffer b = bytes().putLong(11);
@@ -128,6 +129,7 @@ public final class MonitorTest {
                         rejectedRequests++;
                         throw new PtpError(0x201D);
                     }
+                    if (onStatus != null) onStatus.run();
                     return properties();
                 case 0x1009:
                     check(params[0] == 0xffffc002);
@@ -138,6 +140,7 @@ public final class MonitorTest {
                     ByteBuffer data = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
                     int value = out.length == 2 ? data.getShort() : data.getInt();
                     writes.add(new Write(op, params[0], value, out.length));
+                    if (onWrite != null) onWrite.run();
                     break;
                 default: throw new AssertionError("Unexpected PTP operation " + op);
             }
@@ -206,6 +209,48 @@ public final class MonitorTest {
         }
     }
 
+    private static void pausedControls() {
+        for (String action : List.of("start", "stop", "photo", "set:iso:100")) {
+            for (boolean resume : new boolean[]{false, true}) {
+                FakeUsb fake = new FakeUsb();
+                fake.dest = 0x11;
+                fake.recording = action.equals("stop") ? 1 : 0;
+                try (Monitor app = new Monitor(() -> fake, UUID.randomUUID())) {
+                    check(app.command("usb").contains("\"online\":true"));
+                    fake.onStatus = () -> {
+                        app.visible(false);
+                        if (resume) app.visible(true);
+                    };
+                    check(app.command(action).contains("\"error\"") && fake.writes.isEmpty());
+                    fake.onStatus = null;
+                    if (resume) {
+                        check(app.command("mf:1").contains("\"online\":true"));
+                        check(fake.writes.size() == 1);
+                    }
+                    app.command("disconnect");
+                    check(fake.closed);
+                }
+            }
+        }
+        for (int pressed : List.of(1, 2)) {
+            FakeUsb fake = new FakeUsb();
+            fake.dest = 0x11;
+            try (Monitor app = new Monitor(() -> fake, UUID.randomUUID())) {
+                check(app.command("usb").contains("\"online\":true"));
+                fake.onWrite = () -> {
+                    if (fake.writes.size() == pressed) app.visible(false);
+                };
+                String result = app.command("photo");
+                check(result.contains("\"error\"") == (pressed == 1));
+                check(fake.writes.size() == 2 * pressed);
+                for (int i = 0; i < pressed; i++) {
+                    check(fake.writes.get(i).equals(new Write(0x9207, 0xD2C1 + i, 2, 2)));
+                    check(fake.writes.get(2*pressed-1-i).equals(new Write(0x9207, 0xD2C1 + i, 1, 2)));
+                }
+            }
+        }
+    }
+
     private static byte[] preview(Monitor monitor) throws Exception {
         CompletableFuture<byte[]> result = new CompletableFuture<>();
         monitor.requestFrame(result::complete);
@@ -269,6 +314,7 @@ public final class MonitorTest {
     public static void main(String[] args) throws Exception {
         parser();
         controls();
+        pausedControls();
         asyncPreview();
         System.out.println("Monitor synthetic SDIO OK");
     }

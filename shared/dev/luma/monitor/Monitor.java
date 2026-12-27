@@ -38,6 +38,8 @@ public final class Monitor implements Closeable {
     private byte[] previewMessage;
     private boolean plainStatus;
     private volatile boolean visible = true;
+    // A command can outlive a whole background/foreground cycle while queued or reading status.
+    private volatile Object controlEpoch = new Object();
 
     public Monitor(Usb usb, UUID guid) {
         this.usb = usb;
@@ -56,6 +58,9 @@ public final class Monitor implements Closeable {
     }
 
     public String command(String input) {
+        if ("disconnect".equals(input) || "usb".equals(input) || input.startsWith("wifi:"))
+            controlEpoch = new Object();
+        Object epoch = controlEpoch;
         if ("pausePreview".equals(input) && device instanceof Wifi wifi) wifi.signalPause();
         return serial(() -> {
             if (!visible && !"disconnect".equals(input)) {
@@ -63,7 +68,7 @@ public final class Monitor implements Closeable {
                 return error("Приложение свёрнуто");
             }
             try {
-                return execute(input);
+                return execute(input, epoch);
             } catch (IOException | RuntimeException e) {
                 if (props == null || "status".equals(input) && !(e instanceof Transport.PtpError)) disconnect();
                 return error(e.getMessage());
@@ -145,7 +150,11 @@ public final class Monitor implements Closeable {
         if (device instanceof Wifi && props.url != null) ((Wifi) device).liveViewUrl(props.url);
     }
 
-    private String execute(String input) throws IOException {
+    private void requireControl(Object epoch) throws IOException {
+        if (!visible || epoch != controlEpoch) throw new IOException("Команда Sony отменена после смены сеанса");
+    }
+
+    private String execute(String input, Object epoch) throws IOException {
         if ("disconnect".equals(input)) {
             disconnect();
             lastError = null;
@@ -153,6 +162,7 @@ public final class Monitor implements Closeable {
         }
         if ("usb".equals(input) || input.startsWith("wifi:")) {
             connect(input);
+            controlEpoch = new Object(); // Reject controls queued before the handshake completed.
             return props.json();
         }
         if (device == null) return lastError != null ? error(lastError) : "{\"online\":false}";
@@ -160,6 +170,7 @@ public final class Monitor implements Closeable {
         int expected = parts[0].equals("tap") || parts[0].equals("set") ? 3 :
                 parts[0].equals("mf") || parts[0].equals("zoom") ? 2 : 1;
         if (parts.length != expected) throw new IOException("Некорректная команда");
+        if (!"status".equals(input) && !"pausePreview".equals(input)) requireControl(epoch);
         switch (parts[0]) {
             case "pausePreview":
                 if (device instanceof Wifi wifi) wifi.pausePreview();
@@ -173,6 +184,7 @@ public final class Monitor implements Closeable {
                 boolean start = "start".equals(input);
                 long state = props.value(0xD21D);
                 if (state < 0 || (state == 1) == start) throw new IOException("Проверь статус REC на Sony");
+                requireControl(epoch);
                 control(0xD2C8, start ? 2 : 1);
                 break;
             case "af":
@@ -184,8 +196,13 @@ public final class Monitor implements Closeable {
                     throw new IOException("Сначала выбери Camera Only или PC + Camera на Sony");
                 if (props.value(0xD21D) == 1 || props.value(0xD249) <= 0 || props.value(0xD249) == 0xffffffffL)
                     throw new IOException("Выбери режим фото и проверь карту памяти");
-                try { control(0xD2C1, 2); sleep(260); pulse(0xD2C2, 100); }
-                finally { control(0xD2C1, 1); }
+                requireControl(epoch);
+                try {
+                    control(0xD2C1, 2);
+                    sleep(260);
+                    requireControl(epoch);
+                    pulse(0xD2C2, 100);
+                } finally { control(0xD2C1, 1); }
                 break;
             case "mf":
                 control(0xD2D1, number(parts, 1, -7, 7));
@@ -204,6 +221,7 @@ public final class Monitor implements Closeable {
                 break;
             case "set":
                 refresh();
+                requireControl(epoch);
                 props.set(device, parts[1], Long.parseLong(parts[2]));
                 break;
             default: throw new IOException("Неизвестная команда");
@@ -227,6 +245,7 @@ public final class Monitor implements Closeable {
     }
 
     void visible(boolean shown) {
+        if (shown != visible) controlEpoch = new Object();
         visible = shown;
         if (!shown && device instanceof Wifi wifi) {
             wifi.signalPause();
@@ -361,6 +380,8 @@ public final class Monitor implements Closeable {
     }
 
     @Override public void close() {
+        visible = false;
+        controlEpoch = new Object();
         serial(() -> { disconnect(); return true; }, false);
         worker.shutdown();
     }

@@ -292,6 +292,21 @@ PREVIEW = r"""async failure => {
     report.empty=await b===null&&fetched===0;
     report.legacyDecoder=(await readLiveFrame(false)) instanceof Blob&&requested===2&&fetched===1;
     const timer=window.setTimeout;
+    if(failure==='late'){
+        source='wifi';
+        let deadline=0;
+        window.setTimeout=(fn,ms)=>{
+            deadline=ms;
+            return timer(fn,ms>5400?100:0);
+        };
+        JpegPreview.postMessage=()=>timer(()=>JpegPreview.onmessage({data}),10);
+        const first=await readLiveFrame(true);
+        window.setTimeout=timer;
+        const second=await readLiveFrame(true);
+        report.keptBinary=deadline>7000&&first?.byteLength===6&&second?.byteLength===6&&
+            !!previewPort&&fetched===1;
+        return report;
+    }
     if(failure==='timeout')window.setTimeout=fn=>timer(fn,0);
     JpegPreview.postMessage=()=>{
         requested++;
@@ -335,7 +350,7 @@ if __name__ == "__main__":
                                    shown=[2, 4, 7], decoders=6), damaged
             print("PASS isolated and repeated JPEG decode failures", flush=True)
             page.add_init_script("window.JpegPreview={}")
-            for failure in ("throw", "timeout", "invalid", "size", "short"):
+            for failure in ("throw", "timeout", "invalid", "size", "short", "late"):
                 page.reload()
                 page.wait_for_function("original.width>1")
                 results = page.evaluate(PREVIEW, failure)

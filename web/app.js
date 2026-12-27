@@ -1038,7 +1038,9 @@ async function readLiveFrame(codec) {
     if(codec&&previewPort) {
         if(acceptPreview)return null;
         const data=await new Promise(resolve=>{
-            const timeout=setTimeout(()=>acceptPreview?.(),4500);
+            // Allow one delayed Wi-Fi read to finish without retiring the binary bridge.
+            // The four-second signal deadline and stale-frame check are independent.
+            const timeout=setTimeout(()=>acceptPreview?.(),source==='wifi'?7500:4500);
             acceptPreview=value=>{
                 clearTimeout(timeout);
                 acceptPreview=null;

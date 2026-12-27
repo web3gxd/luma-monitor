@@ -35,7 +35,7 @@ class UnstableCamera(mock_sony.Camera):
                 return 0x2019, b""
             if self.silent:
                 self.waiting.set()
-                self.resume.wait(8)
+                self.resume.wait(15)
                 self.silent = False
             self.frames += 1
         if op == 0x9207 and key == 0xd2c2 and payload == b"\x02\x00":
@@ -163,6 +163,19 @@ def check(page, url, ip, cycles):
         assert page.evaluate("opt.log&&opt.peak&&!pending&&online")
         print(f"PASS {cycle+1} socket dropped, offline in {lost-start:.2f} s, "
               f"reconnected in {time.monotonic()-lost:.2f} s, no command replay", flush=True)
+    # Exhausting the grace period must eventually close a completely silent connection.
+    camera.silent = True
+    assert camera.waiting.wait(5)
+    begin = time.monotonic()
+    try:
+        expect(page.locator("#warning")).to_be_visible(timeout=6000)
+        expect(page.locator("#rec")).to_be_hidden(timeout=6500)
+        expect(page.locator("#badge")).not_to_contain_text("LIVE")
+        assert not camera.moves and not camera.shutters
+        assert len(UnstableCamera.sessions) == cycles + 1
+        print(f"PASS silent peer closed after {time.monotonic()-begin:.2f} s without reconnect", flush=True)
+    finally:
+        camera.resume.set()
     assert not errors, errors
 
 
