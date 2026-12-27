@@ -45,6 +45,7 @@ interface PreviewSource {
 
 /** Each response owns its buffer until close. Only one idle array is retained per camera. */
 final class PreviewBuffer {
+    static final int MAX_PADDING = 48 * 1024;
     private static final byte[] CLOSED = new byte[0];
     private byte[] idle;
 
@@ -60,15 +61,39 @@ final class PreviewBuffer {
     }
 
     InputStream open(byte[] array, int offset, int length) {
-        return new ByteArrayInputStream(array, offset, length) {
-            @Override public synchronized void close() {
-                if (buf == CLOSED) return;
-                byte[] released = buf;
-                buf = CLOSED;
-                pos = mark = count = 0;
-                recycle(released);
-            }
-        };
+        return new Frame(array, offset, length);
+    }
+
+    final class Frame extends ByteArrayInputStream {
+        Frame(byte[] array, int offset, int length) { super(array, offset, length); }
+
+        // Posting a WebMessage transfers this array to the UI. Recycle the previous
+        // reply only after the viewer has requested a new one. close() must not
+        // re-issue a frame that WebView has yet to consume.
+        synchronized byte[] takeForMessage(byte[] previous) {
+            if (pos != 0 || count == 0 || buf.length < count + 4
+                    || buf.length > count + 4 + MAX_PADDING || buf.length > 1024*1024) return null;
+            byte[] packet = detach();
+            if (previous != null && previous != packet) recycle(previous);
+            return packet;
+        }
+
+        // Keep the large source for alternating sizes. Drop it after two smaller replies.
+        synchronized void discardOversized(byte[] previous) {
+            if (mark == 0 && buf.length > count + 4 + MAX_PADDING
+                    && previous != null && previous.length < buf.length) detach();
+        }
+
+        private byte[] detach() {
+            byte[] released = buf;
+            buf = CLOSED;
+            pos = mark = count = 0;
+            return released;
+        }
+
+        @Override public synchronized void close() {
+            if (buf != CLOSED) recycle(detach());
+        }
     }
 
     static int jpegStart(byte[] data, int start, int end) {

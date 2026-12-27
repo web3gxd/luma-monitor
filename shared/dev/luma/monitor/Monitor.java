@@ -337,11 +337,15 @@ public final class Monitor implements Closeable {
             if (n < 5 || n > 8 * 1024 * 1024) throw new IOException("Некорректный размер превью");
             // ImageDecoder needs the JPEG at offset zero on Android. Store its
             // little-endian length at the end and disclose no previous pixels in the gap.
-            byte[] packet = previewMessage;
-            if (packet == null || packet.length < n+4 || packet.length > n+4+48*1024)
-                packet = new byte[(n+4+16383) & ~16383];
+            byte[] packet = jpeg instanceof PreviewBuffer.Frame frame ? frame.takeForMessage(previewMessage) : null;
+            if (packet == null) {
+                packet = previewMessage;
+                if (packet == null || packet.length < n+4 || packet.length > n+4+PreviewBuffer.MAX_PADDING)
+                    packet = new byte[(n+4+16383) & ~16383];
+                if (jpeg.read(packet,0,n) != n) throw new IOException("Неполный кадр Sony");
+                if (jpeg instanceof PreviewBuffer.Frame frame) frame.discardOversized(previewMessage);
+            }
             previewMessage = packet.length <= 1024*1024 ? packet : null;
-            if (jpeg.read(packet,0,n) != n) throw new IOException("Неполный кадр Sony");
             int end = packet.length-4;
             Arrays.fill(packet,n,end,(byte) 0);
             packet[end] = (byte)n;

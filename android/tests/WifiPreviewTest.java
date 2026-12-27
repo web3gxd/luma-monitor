@@ -1,9 +1,7 @@
 package dev.luma.monitor;
 
-import com.sun.management.ThreadMXBean;
 import java.io.DataInputStream;
 import java.io.InputStream;
-import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -145,12 +143,11 @@ public final class WifiPreviewTest {
                 try (InputStream b = next(wifi)) {
                     if (b.readAllBytes()[3] != 2) throw new AssertionError();
                 }
-                ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
-                long id = Thread.currentThread().getId(), start = 0;
+                long start = 0;
                 byte[] scratch = new byte[SIZE];
                 long[] samples = new long[COUNT];
                 for (int i = 0; i < COUNT + 100; i++) {
-                    if (i == 100) start = bean.getThreadAllocatedBytes(id);
+                    if (i == 100) start = BenchAlloc.current();
                     long before = System.nanoTime();
                     try (InputStream jpeg = next(wifi)) {
                         if (jpeg.readNBytes(scratch, 0, SIZE) != SIZE || jpeg.read() != -1
@@ -158,7 +155,7 @@ public final class WifiPreviewTest {
                     }
                     if (i >= 100) samples[i - 100] = System.nanoTime() - before;
                 }
-                long allocated = bean.getThreadAllocatedBytes(id) - start;
+                long allocated = BenchAlloc.current() - start;
                 java.util.Arrays.sort(samples);
                 System.out.printf(java.util.Locale.ROOT,
                         "PTP/IP %s: %.1f Java bytes/frame, median %.1f us, p95 %.1f us%n",

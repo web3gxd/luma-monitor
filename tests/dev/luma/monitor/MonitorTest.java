@@ -1,6 +1,7 @@
 package dev.luma.monitor;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -80,7 +81,7 @@ public final class MonitorTest {
 
     record Write(int op, int property, int value, int width) { }
 
-    private static final class FakeUsb implements Transport {
+    private static class FakeUsb implements Transport {
         final List<Write> writes = new ArrayList<>();
         final List<Integer> phases = new ArrayList<>();
         String model = "ZV-E10";
@@ -303,6 +304,70 @@ public final class MonitorTest {
         }
     }
 
+    private static void pooledPreview(boolean alternate) throws Exception {
+        class PooledUsb extends FakeUsb implements PreviewSource {
+            final PreviewBuffer pool = new PreviewBuffer();
+            byte[] source;
+
+            @Override public InputStream frameStream() {
+                source = pool.borrow(image.length);
+                System.arraycopy(image, 0, source, 0, image.length);
+                return pool.open(source, 0, image.length);
+            }
+        }
+        PooledUsb fake = new PooledUsb();
+        byte[] large = new byte[310*1024], middle = new byte[295*1024], small = new byte[90*1024];
+        byte[] reduced = alternate ? new byte[190*1024] : small;
+        for (byte[] jpeg : List.of(large, middle, small, reduced)) {
+            Arrays.fill(jpeg, (byte)(jpeg.length / 1024));
+            jpeg[0] = jpeg[2] = jpeg[jpeg.length-2] = -1;
+            jpeg[1] = -40;
+            jpeg[jpeg.length-1] = -39;
+        }
+        try (Monitor app = new Monitor(() -> fake, UUID.randomUUID())) {
+            check(app.command("usb").contains("\"online\":true"));
+            fake.image = large;
+            byte[] first = preview(app);
+            check(first == fake.source);
+            app.visible(false);
+            check(preview(app) == null && app.frameStream() == null);
+            app.visible(true);
+            fake.image = small;
+            byte[] second;
+            try (InputStream http = app.frameStream()) {
+                check(fake.source != first);
+                checkMessage(first, large);
+                fake.image = large;
+                second = preview(app);
+                check(second == fake.source && second != first);
+                fake.image = middle;
+                check(preview(app) == first && first == fake.source);
+                checkMessage(first, middle); // Includes clearing old JPEG bytes up to the trailer.
+                check(Arrays.equals(http.readAllBytes(), small));
+            }
+            fake.image = small;
+            byte[] compact = preview(app);
+            checkMessage(compact, small);
+            for (int i = 0; i < 4; i++) {
+                fake.image = large;
+                check(preview(app) == second && second == fake.source);
+                fake.image = small;
+                check(preview(app) == compact && compact == fake.source);
+            }
+            // After a sustained drop in size, the old large array must stop circulating.
+            fake.image = reduced;
+            checkMessage(preview(app), reduced);
+            int direct = 0;
+            for (int i = 0; i < 8; i++) {
+                fake.image = i % 2 == 0 ? small : reduced;
+                byte[] packet = preview(app);
+                checkMessage(packet, fake.image);
+                if (packet == fake.source) direct++;
+            }
+            if (direct != 8) throw new AssertionError("Direct packets after shrinking: " + direct + "/8");
+        }
+    }
+
     private static void checkMessage(byte[] packet, byte[] jpeg) {
         int end = packet.length-4;
         int length = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN).getInt(end);
@@ -316,6 +381,8 @@ public final class MonitorTest {
         controls();
         pausedControls();
         asyncPreview();
+        pooledPreview(false);
+        pooledPreview(true);
         System.out.println("Monitor synthetic SDIO OK");
     }
 }
