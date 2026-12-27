@@ -231,25 +231,41 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_exchange<'a>(
             let Ok(mut session) = link.command.lock() else {
                 return io_failure(env);
             };
-            let reply = session.exchange(
-                opcode as u16,
-                payload.as_deref(),
-                bytemuck::cast_slice(&args[..n]),
-                photo_bytes as usize,
-                grace != 0,
-            );
-            let result = match reply {
-                Ok(bytes) => send_to_java(env, bytes, reuse, &status),
-                Err(Error::Ptp(code)) => {
+            let params: &[u32] = bytemuck::cast_slice(&args[..n]);
+            let error = if photo_bytes > 0 {
+                if opcode != 0x1009
+                    || params != [0xffffc001]
+                    || payload.is_some()
+                    || !reuse.is_null()
+                {
+                    return io_failure(env);
+                }
+                let data = JByteArray::new(env, photo_bytes as usize)?;
+                let result = session.read_photo(photo_bytes as usize, &mut |offset, bytes| {
+                    data.set_region(env, offset as i32, bytemuck::cast_slice(bytes))
+                        .map_err(|_| io::Error::other("Запись фото"))
+                });
+                match result {
+                    Ok(()) => {
+                        status.set_region(env, 0, &[photo_bytes])?;
+                        return Ok(data);
+                    }
+                    Err(error) => error,
+                }
+            } else {
+                match session.exchange(opcode as u16, payload.as_deref(), params, grace != 0) {
+                    Ok(bytes) => return send_to_java(env, bytes, reuse, &status),
+                    Err(error) => error,
+                }
+            };
+            match error {
+                Error::Ptp(code) => {
                     status.set_region(env, 0, &[-1 - i32::from(code)])?;
                     Ok(JByteArray::null())
                 }
-                Err(Error::Io(_)) => io_failure(env),
-            };
-            if photo_bytes > 0 {
-                session.release_photo();
+                Error::Io(_) if env.exception_check() => Ok(JByteArray::null()),
+                Error::Io(_) => io_failure(env),
             }
-            result
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

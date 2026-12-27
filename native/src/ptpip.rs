@@ -8,6 +8,14 @@ use std::time::Duration;
 
 const LIMIT: usize = 4 << 20;
 const PHOTO_LIMIT: usize = 64 << 20;
+const PHOTO_CHUNK: usize = 256 << 10;
+type Sink<'a> = dyn FnMut(usize, &[u8]) -> io::Result<()> + 'a;
+
+struct Photo<'a> {
+    size: usize,
+    write: &'a mut Sink<'a>,
+}
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
@@ -229,27 +237,36 @@ impl Session {
         Ok(Cancel(Arc::downgrade(&self.channels)))
     }
 
-    /// Release a large RAW as soon as the host has consumed it.
-    pub fn release_photo(&mut self) {
-        if self.data.capacity() > LIMIT {
-            self.data = Vec::new();
-        }
-    }
-
     pub fn exchange(
         &mut self,
         op: u16,
         out: Option<&[u8]>,
         params: &[u32],
-        photo_bytes: usize,
         allow_grace: bool,
     ) -> Result<&[u8], Error> {
-        self.release_photo();
-        if params.len() > 5
-            || out.is_some_and(|s| s.len() > LIMIT)
-            || photo_bytes > PHOTO_LIMIT
-            || (photo_bytes != 0 && (op != 0x1009 || out.is_some()))
-        {
+        let n = self.transact(op, out, params, None, allow_grace)?;
+        Ok(&self.data[..n])
+    }
+
+    /// The caller owns the destination and must discard it if the final response fails.
+    pub fn read_photo(&mut self, size: usize, write: &mut Sink<'_>) -> Result<(), Error> {
+        if !(1..=PHOTO_LIMIT).contains(&size) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "Размер фото PTP/IP").into());
+        }
+        let photo = Photo { size, write };
+        self.transact(0x1009, None, &[0xffffc001], Some(photo), false)?;
+        Ok(())
+    }
+
+    fn transact(
+        &mut self,
+        op: u16,
+        out: Option<&[u8]>,
+        params: &[u32],
+        photo: Option<Photo<'_>>,
+        allow_grace: bool,
+    ) -> Result<usize, Error> {
+        if params.len() > 5 || out.is_some_and(|s| s.len() > LIMIT) {
             return Err(io::Error::new(ErrorKind::InvalidInput, "Параметры PTP/IP").into());
         }
         if self.channels.closed.load(Ordering::Acquire) {
@@ -263,23 +280,17 @@ impl Session {
         let tid = self.sequence;
         self.sequence = tid.wrapping_add(1);
         let grace = allow_grace
-            && photo_bytes == 0
+            && photo.is_none()
             && out.is_none()
             && (op == 0x9209 || (op == 0x1009 && params == [0xffffc002]));
         let result = self
             .send(op, out, params, tid)
             .map_err(Error::Io)
-            .and_then(|()| self.receive(tid, photo_bytes, grace));
-        match result {
-            Ok(n) => Ok(&self.data[..n]),
-            Err(error) => {
-                self.release_photo();
-                if matches!(error, Error::Io(_)) {
-                    self.channels.close();
-                }
-                Err(error)
-            }
+            .and_then(|()| self.receive(tid, photo, grace));
+        if matches!(result, Err(Error::Io(_))) {
+            self.channels.close();
         }
+        result
     }
 
     fn send(&mut self, op: u16, out: Option<&[u8]>, params: &[u32], tid: u32) -> io::Result<()> {
@@ -308,8 +319,13 @@ impl Session {
         socket.write_all(tx)
     }
 
-    fn receive(&mut self, tid: u32, photo: usize, grace: bool) -> Result<usize, Error> {
-        let limit = if photo == 0 { LIMIT } else { photo };
+    fn receive(
+        &mut self,
+        tid: u32,
+        mut photo: Option<Photo<'_>>,
+        grace: bool,
+    ) -> Result<usize, Error> {
+        let limit = photo.as_ref().map_or(LIMIT, |p| p.size);
         let mut replies = Replies {
             channels: &self.channels,
             events: false,
@@ -319,7 +335,7 @@ impl Session {
         let mut used = 0;
         let mut total = None;
         let mut ended = false;
-        for _ in 0..if photo == 0 { 4096 } else { 65536 } {
+        for _ in 0..if photo.is_none() { 4096 } else { 65536 } {
             let (kind, n) = header(&mut replies)?;
             if matches!(kind, 8 | 13 | 14) {
                 replies.read_exact(buf.get_mut(..n).ok_or_else(invalid)?)?;
@@ -344,7 +360,7 @@ impl Session {
                     return Err(Error::Ptp(code));
                 }
                 if total.is_some_and(|t| !ended || (t != u64::MAX && t != used as u64))
-                    || (photo != 0 && used != photo)
+                    || (photo.is_some() && used != limit)
                 {
                     return Err(invalid().into());
                 }
@@ -352,6 +368,8 @@ impl Session {
             }
             if kind == 9 {
                 let t = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+                // An empty or short transaction may end with DeviceBusy. Require
+                // the exact image size only when the camera confirms success.
                 if t != u64::MAX && t > limit as u64 {
                     return Err(invalid().into());
                 }
@@ -363,21 +381,37 @@ impl Session {
                 return Err(invalid().into());
             }
             let end = used + count;
-            // Reserve a known response once, before reading its first fragment.
-            let need = total.filter(|&t| t != u64::MAX).map_or(end, |t| t as usize);
+            let need = if photo.is_some() {
+                PHOTO_CHUNK.min(limit)
+            } else {
+                total
+                    .filter(|&t| t != u64::MAX)
+                    .map_or(end, |t| t as usize)
+                    .next_power_of_two()
+            };
             if need > self.data.len() {
-                let size = if photo > 0 {
-                    photo
-                } else {
-                    need.next_power_of_two()
-                };
                 self.data
-                    .try_reserve_exact(size - self.data.len())
+                    .try_reserve_exact(need - self.data.len())
                     .map_err(io::Error::other)?;
-                self.data.resize(size, 0);
+                self.data.resize(need, 0);
             }
-            replies.read_exact(&mut self.data[used..end])?;
-            used = end;
+            if let Some(p) = &mut photo {
+                // A PTP fragment can be arbitrarily large or small. Coalesce on
+                // the wire, never hold a second RAW or a pinned host array.
+                while used < end {
+                    let cursor = used % PHOTO_CHUNK;
+                    let len = (end - used).min(PHOTO_CHUNK - cursor);
+                    let filled = cursor + len;
+                    replies.read_exact(&mut self.data[cursor..filled])?;
+                    used += len;
+                    if filled == PHOTO_CHUNK || used == limit {
+                        (p.write)(used - filled, &self.data[..filled])?;
+                    }
+                }
+            } else {
+                replies.read_exact(&mut self.data[used..end])?;
+                used = end;
+            }
             ended = kind == 12;
         }
         Err(invalid().into())
@@ -448,15 +482,12 @@ mod tests {
         send(&c, 8, &[1, 2, 3]);
         send(&c, 12, &[0, 0, 0, 0, 8]);
         send(&c, 7, &[1, 32, 0, 0, 0, 0]);
-        assert_eq!(
-            session.exchange(0x9209, None, &[], 0, true).unwrap(),
-            &[7, 8]
-        );
+        assert_eq!(session.exchange(0x9209, None, &[], true).unwrap(), &[7, 8]);
         expect(&c, 6, &[1, 0, 0, 0, 9, 0x92, 0, 0, 0, 0]);
         expect(&c, 14, &[]);
         send(&c, 7, &[25, 32, 1, 0, 0, 0]);
         assert!(matches!(
-            session.exchange(0x9205, Some(&[1, 0]), &[0xd26a], 0, false),
+            session.exchange(0x9205, Some(&[1, 0]), &[0xd26a], false),
             Err(Error::Ptp(0x2019))
         ));
         expect(&c, 6, &[2, 0, 0, 0, 5, 0x92, 1, 0, 0, 0, 0x6a, 0xd2, 0, 0]);
@@ -464,12 +495,7 @@ mod tests {
         expect(&c, 12, &[1, 0, 0, 0, 1, 0]);
         for op in [0x1002u16, 0x9210] {
             send(&c, 7, &[1, 32, 0, 0, 0, 0]);
-            assert!(
-                session
-                    .exchange(op, None, &[], 0, false)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(session.exchange(op, None, &[], false).unwrap().is_empty());
             let [lo, hi] = op.to_le_bytes();
             expect(&c, 6, &[1, 0, 0, 0, lo, hi, 0, 0, 0, 0]);
         }
@@ -486,13 +512,13 @@ mod tests {
             expect(&c, 6, &[1, 0, 0, 0, 3, 0x10, 1, 0, 0, 0]);
             send(&c, 7, &[1, 32, 1, 0, 0, 0]);
         });
-        session.exchange(0x9209, None, &[], 0, true).unwrap();
+        session.exchange(0x9209, None, &[], true).unwrap();
         #[cfg(not(windows))]
         assert_eq!(
             session.channels.command.read_timeout().unwrap(),
             Some(TIMEOUT)
         );
-        session.exchange(0x1003, None, &[], 0, false).unwrap();
+        session.exchange(0x1003, None, &[], false).unwrap();
         camera.join().unwrap();
     }
 
@@ -501,8 +527,7 @@ mod tests {
         for lose_events in [false, true] {
             let (mut session, c, e) = pair();
             let cancel = session.cancel_handle().unwrap();
-            let worker =
-                thread::spawn(move || session.exchange(0x9209, None, &[], 0, true).is_err());
+            let worker = thread::spawn(move || session.exchange(0x9209, None, &[], true).is_err());
             expect(&c, 6, &[1, 0, 0, 0, 9, 0x92, 0, 0, 0, 0]);
             let start = Instant::now();
             if lose_events {
@@ -538,7 +563,7 @@ mod tests {
             assert_eq!(c.read(&mut [0]).unwrap(), 0);
         });
         assert!(matches!(
-            session.exchange(0x9207, Some(&[2, 0]), &[0xd2c8], 0, true),
+            session.exchange(0x9207, Some(&[2, 0]), &[0xd2c8], true),
             Err(Error::Io(_))
         ));
         assert!(cancel.is_closed());
@@ -557,7 +582,7 @@ mod tests {
             let cancel = session.cancel_handle().unwrap();
             send(&c, ty, payload);
             assert!(matches!(
-                session.exchange(0x9209, None, &[], 0, true),
+                session.exchange(0x9209, None, &[], true),
                 Err(Error::Io(_))
             ));
             assert!(cancel.is_closed());
@@ -565,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn reuse_preview_and_release_large_photo() {
+    fn reuse_preview_and_stream_large_photo() {
         let (mut session, c, _e) = pair();
         const PHOTO: usize = LIMIT + 77;
         const N: u32 = 128;
@@ -590,9 +615,7 @@ mod tests {
         let start = Instant::now();
         let mut base = std::ptr::null();
         for id in 0..N {
-            let image = session
-                .exchange(0x1009, None, &[0xffffc002], 0, true)
-                .unwrap();
+            let image = session.exchange(0x1009, None, &[0xffffc002], true).unwrap();
             if id == 0 {
                 base = image.as_ptr();
             }
@@ -603,13 +626,74 @@ mod tests {
             "{N} x 96 KiB loopback: {:?}, one backing buffer",
             start.elapsed()
         );
-        let raw = session
-            .exchange(0x1009, None, &[0xffffc001], PHOTO, false)
+        let mut written = 0;
+        session
+            .read_photo(PHOTO, &mut |offset, bytes| {
+                assert_eq!(offset, written);
+                assert_eq!(bytes.len(), PHOTO_CHUNK.min(PHOTO - offset));
+                assert!(bytes.iter().all(|&b| b == 37));
+                written += bytes.len();
+                Ok(())
+            })
             .unwrap();
-        assert_eq!(raw.len(), PHOTO);
-        assert!(raw.iter().all(|&b| b == 37));
-        session.release_photo();
-        assert_eq!(session.data.capacity(), 0);
+        assert_eq!(written, PHOTO);
+        assert!(session.data.capacity() <= PHOTO_CHUNK);
         camera.join().unwrap();
+    }
+
+    #[test]
+    fn short_oversized_and_failed_destination_close_the_session() {
+        for case in 0..4 {
+            let (mut session, c, _e) = pair();
+            let cancel = session.cancel_handle().unwrap();
+            let mut begin = [0; 12];
+            begin[4..].copy_from_slice(&[4u64, u64::MAX, 3, 4][case].to_le_bytes());
+            send(&c, 9, &begin);
+            let payload = [0, 0, 0, 0, 1, 2, 3, 4, 5];
+            send(&c, 12, &payload[..[7, 9, 7, 8][case]]);
+            send(&c, 7, &[1, 32, 0, 0, 0, 0]);
+            let mut calls = 0;
+            let result = session.read_photo(4, &mut |_, _| {
+                calls += 1;
+                Err(io::Error::other("test destination"))
+            });
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(calls, usize::from(case == 3));
+            assert!(cancel.is_closed());
+        }
+    }
+
+    #[test]
+    fn photo_error_discards_bytes_but_leaves_the_next_command_usable() {
+        let (mut session, c, _e) = pair();
+        let cancel = session.cancel_handle().unwrap();
+        send(&c, 9, &[0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]);
+        send(&c, 10, &[0, 0, 0, 0, 45, 50]);
+        send(&c, 12, &[0, 0, 0, 0, 12, 21]);
+        send(&c, 7, &[25, 32, 0, 0, 0, 0]);
+        let mut writes = 0;
+        let result = session.read_photo(4, &mut |offset, data| {
+            assert_eq!(offset, 0);
+            assert_eq!(data, [45, 50, 12, 21]);
+            writes += 1;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Ptp(0x2019))));
+        assert_eq!(writes, 1);
+        assert!(!cancel.is_closed());
+        send(&c, 7, &[1, 32, 1, 0, 0, 0]);
+        assert_eq!(session.exchange(0x9209, None, &[], true).unwrap(), &[]);
+    }
+
+    #[test]
+    fn busy_after_empty_photo_keeps_session_alive() {
+        let (mut session, c, _e) = pair();
+        send(&c, 9, &[0; 12]);
+        send(&c, 12, &[0; 4]);
+        send(&c, 7, &[25, 32, 0, 0, 0, 0]);
+        let result = session.read_photo(4, &mut |_, _| panic!("Unexpected data"));
+        assert!(matches!(result, Err(Error::Ptp(0x2019))));
+        send(&c, 7, &[1, 32, 1, 0, 0, 0]);
+        assert_eq!(session.exchange(0x9209, None, &[], true).unwrap(), &[]);
     }
 }
