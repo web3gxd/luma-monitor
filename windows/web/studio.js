@@ -111,6 +111,7 @@ const image=async (cmd,signal,shot)=>{
     return URL.createObjectURL(await response.blob());
 };
 const current=()=>items.find(i=>i.id===selected);
+const sameImage=(a,b)=>a.id===b.id&&a.name===b.name&&a.imageRev===b.imageRev;
 const mark=i=>edits.get(i.id)||i;
 function filtered(){
     const filter=$('pFilter').value;
@@ -162,10 +163,13 @@ function renderRoll(){
     let slot=0;
     for(const item of visible){
         let button=thumbnails.get(item.id);
-        if(button&&button.title!==item.name){releaseThumbnail(item.id);button=null;}
+        if(button&&(button.title!==item.name||button.imageRev!==item.imageRev)){
+            releaseThumbnail(item.id);button=null;
+        }
         if(!button){
             button=document.createElement('button');button.photoId=item.id;
-            if(review&&item.id===selected){
+            button.imageRev=item.imageRev;
+            if(review&&item.id===selected&&item.imageRev===img.imageRev){
                 // Reuse the decoded still instead of asking ImageIO to decode 24 MP a second time.
                 const ratio=180/Math.max(img.naturalWidth,img.naturalHeight);
                 const thumb=makeCanvas(Math.max(1,Math.round(img.naturalWidth*ratio)),Math.max(1,Math.round(img.naturalHeight*ratio)));
@@ -308,7 +312,7 @@ async function openShot(shot,automatic=false){
         decoding=next.decode().then(()=>true,()=>false);
         const ready=await decoding;
         decoding=null;
-        if(signal.aborted||!studio||!items.some(i=>i.id===shot.id&&i.name===shot.name))return;
+        if(signal.aborted||!studio||!items.some(i=>sameImage(i,shot)))return;
         if(!ready)throw Error('JPEG ещё не готов или повреждён');
         // Preserve the inspected point as a fraction of the frame. An EXIF
         // rotation or higher-resolution companion can change both dimensions.
@@ -318,7 +322,7 @@ async function openShot(shot,automatic=false){
             ty*=next.naturalHeight/img.naturalHeight;
         }else tx=ty=0;
         dragging=null;
-        next.id=img.id;next.alt='';
+        next.id=img.id;next.alt='';next.imageRev=shot.imageRev;
         img.replaceWith(next);img.removeAttribute('src');img=next;
         // The two fixed-size overlays are reusable until the still or their settings change.
         maskLimit=scopeMode=null;
@@ -525,9 +529,10 @@ async function sync(choose=false){
         const changed=folder!==data.folder;
         if(choose)$('pFilter').value='all';
         if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
-        const active=deferred?.id??opening?.id??(review?selected:null);
-        const upgraded=active&&items.some(i=>i.id===active&&i.embedded)
-            &&data.items.find(i=>i.id===active&&!i.embedded);
+        // An external editor can replace the JPEG without changing the paired RAW.
+        const active=deferred?.id??opening?.pending??opening?.id??(review?selected:null);
+        const oldImage=active&&items.find(i=>i.id===active);
+        const replacement=oldImage&&data.items.find(i=>i.id===active&&!sameImage(i,oldImage));
         const ids=new Set(items.map(i=>i.id));
         if(!changed&&edits.size){
             const previous=new Map(items.map(item=>[item.id,item]));
@@ -564,7 +569,7 @@ async function sync(choose=false){
         }else if(changed&&data.rawOnly)notify('ARW без превью · '+data.rawOnly+'. Для просмотра нужен JPEG.');
         controls();
         if(choose&&items.length&&!online&&(changed||!current()))openShot(items[0]);
-        else if(upgraded)openShot(upgraded,deferred?.automatic||opening?.automatic||!!holdTimer);
+        else if(replacement)openShot(replacement,deferred?.automatic||opening?.automatic||!!holdTimer);
         else if(index&&review&&!opening&&$('pFilter').value==='best'){
             const best=filtered();
             const target=deferred?.id??selected;

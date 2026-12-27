@@ -103,6 +103,37 @@ def check(page, launch, root, source):
     expect(page.locator("#pPick")).to_have_attribute("aria-pressed", "true")
     expect(page.locator("#pStars .on")).to_have_count(4)
     assert frame() == full
+    # Another tool regenerates the JPEG under the same name, then temporarily
+    # removes it. Only the pixels changed. The 4-star pick belongs to the RAW.
+    companion = root / "A.JPG"
+    replacement = jpeg(600, 900)
+    (root / "incoming.tmp").write_bytes(replacement)
+    (root / "incoming.tmp").replace(companion)
+    expect(caption).to_contain_text("600 × 900", timeout=8000)
+    assert frame() == replacement
+    expect(page.locator("#pApply")).to_be_enabled()
+    expect(page.locator("#pStars .on")).to_have_count(4)
+    expect(page.locator(".roll button.active canvas")).to_have_attribute("height", "180")
+    # An editor may overwrite in place. Do not lose the selection, or save
+    # against an incomplete companion. Verify the fallback, then remove the JPEG.
+    companion.write_bytes(full[:4])
+    expect(caption).to_contain_text("480 × 720", timeout=8000)
+    with page.expect_response(lambda r: "/photos?rate:" in r.url) as reply:
+        page.keyboard.press("Control+s")
+    assert "error" in reply.value.json() and not (root / "A.xmp").exists()
+    expect(page.locator("#pApply")).to_be_enabled()
+    companion.unlink()
+    next_list()
+    expect(caption).to_contain_text("480 × 720", timeout=8000)
+    expect(caption).to_contain_text("Превью ARW")
+    assert frame() == first
+    expect(page.locator("#pPick")).to_have_attribute("aria-pressed", "true")
+    companion.write_bytes(full)
+    expect(caption).to_contain_text("1080 × 720", timeout=8000)
+    expect(page.locator(".roll button")).to_have_count(1)
+    expect(page.locator(".roll button.active canvas")).to_have_attribute("width", "180")
+    expect(page.locator("#pStars .on")).to_have_count(4)
+    assert frame() == full
     page.keyboard.press("Control+s")
     expect(page.locator("#pApply")).to_have_text("XMP", timeout=15000)
     expect(page.locator("#pApply")).to_be_disabled()

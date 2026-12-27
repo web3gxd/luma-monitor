@@ -20,7 +20,7 @@ final class PhotoFolder implements AutoCloseable {
     private Path root;
     private Object rootId;
     private WatchService watch;
-    private long revision, serial;
+    private long revision, serial, imageVersion;
     private record Asset(Path path, long size, FileTime modified, FileTime created, Object fileKey) {
         static Asset read(Path path) throws IOException {
             try {
@@ -33,8 +33,7 @@ final class PhotoFolder implements AutoCloseable {
         boolean unchanged() throws IOException { return equals(read(path)); }
         String name() { return path.getFileName().toString(); }
     }
-    private record Shot(long id, Asset image, Asset raw, FileTime order) {
-        Shot(long id, Asset image, Asset raw) { this(id,image,raw,image.modified); }
+    private record Shot(long id, Asset image, Asset raw, FileTime order, long imageRev) {
         boolean embedded() { return image==raw; }
     }
     private final Map<Long,Shot> shots = new HashMap<>();
@@ -214,19 +213,29 @@ final class PhotoFolder implements AutoCloseable {
         return new Index(jpgs, raws, sidecars, ambiguous);
     }
 
-    // Enumerate candidates without opening a single RAW. Inspect only visible frames.
-    private Shot candidate(Asset raw) {
-        if (raw.size<40 || !NativeCore.available()) return null;
-        var view=embedded.computeIfAbsent(raw,asset->new Embedded(++serial,null));
-        return view.id==0 ? null : new Shot(view.id,raw,raw);
+    // Marks belong to the unchanged RAW. Its displayed JPEG can change independently.
+    private Shot updateShot(Shot old, Asset image, Asset raw) {
+        if (old!=null && old.image.equals(image) && Objects.equals(old.raw,raw)) return old;
+        if (raw!=null && image!=raw) embedded.remove(raw);
+        if (old!=null && raw!=null) {
+            if (raw.equals(old.raw)) {
+                cache.remove(old.id);
+                return new Shot(old.id,image,raw,old.order,++imageVersion);
+            }
+            if (old.raw==null && old.image.equals(image))
+                return new Shot(old.id,image,raw,old.order,old.imageRev);
+        }
+        return new Shot(++serial,image,raw,image.modified,0);
     }
 
-    // A real JPEG replaces the preview under its existing ID, preserving unsaved edits.
-    private long jpegId(Asset raw) {
-        Embedded old=embedded.remove(raw);
-        if (old==null || old.id==0) return ++serial;
-        cache.remove(old.id);
-        return old.id;
+    // Enumerate candidates without opening a single RAW. Inspect only visible frames.
+    private Shot candidate(Asset raw, Shot old) {
+        if (raw.size<40 || !NativeCore.available()) return null;
+        var view=embedded.get(raw);
+        if (view!=null && view.id==0) return null;
+        Shot shot=updateShot(old,raw,raw);
+        if (view==null || view.id!=shot.id) embedded.put(raw,new Embedded(shot.id,null));
+        return shot;
     }
 
     // External tethering tools often create the final name before writing the pixels.
@@ -251,13 +260,17 @@ final class PhotoFolder implements AutoCloseable {
             // Full Unicode uppercasing can collapse distinct Windows names (Straße and STRASSE).
             if (raw!=null && !raw.path.equals(sibling(jpg,".ARW"))) raw=null;
             Shot old = previous.get(key);
-            if (old!=null && old.embedded() && old.raw.equals(raw) && !completeJpeg(jpg)) {
-                next.put(old.id,old);
+            if (old!=null && raw!=null && raw.equals(old.raw) && !old.image.equals(jpg) && !completeJpeg(jpg)) {
+                // A truncated companion cannot be streamed. Keep an explicitly selected JPEG
+                // restricted to that file, otherwise show the RAW while the writer finishes.
+                String preferred=selection.getOrDefault(key,"");
+                if (!preferred.isEmpty() && !preferred.equalsIgnoreCase(old.image.name())) continue;
+                Shot fallback=preferred.isEmpty() ? candidate(raw,old) : null;
+                next.put(old.id,fallback!=null ? fallback : old);
                 continue;
             }
-            boolean same = old != null && old.image.equals(jpg) && (old.raw == null || old.raw.equals(raw));
-            long id = same ? old.id : jpegId(raw);
-            next.put(id,new Shot(id,jpg,raw,old!=null && id==old.id ? old.order : jpg.modified));
+            Shot shot=updateShot(old,jpg,raw);
+            next.put(shot.id,shot);
         }
         int singles = index.raws.size();
         for (Shot shot : next.values()) if (shot.raw != null) singles--;
@@ -265,7 +278,7 @@ final class PhotoFolder implements AutoCloseable {
             String key=entry.getKey();
             if (index.jpgs.containsKey(key) || index.ambiguous.contains(key)
                     || !selection.getOrDefault(key,"").isEmpty()) continue;
-            Shot shot=candidate(entry.getValue());
+            Shot shot=candidate(entry.getValue(),previous.get(key));
             if (shot!=null) {
                 next.put(shot.id,shot);
                 singles--;
@@ -532,18 +545,18 @@ final class PhotoFolder implements AutoCloseable {
         if (!selection.isEmpty()) selection.put(stem(saved.name()),"");
         // Direct captures only change one pair, even in a folder with thousands of frames.
         if (jpeg) {
-            long id=jpegId(second ? first : null);
-            Shot old=shots.get(id);
-            Shot shot=new Shot(id,saved,second ? first : null,old!=null ? old.order : saved.modified);
-            shots.put(id,shot);
-            ratings.put(id,readRating(shot));
+            Embedded view=second ? embedded.get(first) : null;
+            Shot old=view==null ? null : shots.get(view.id);
+            Shot shot=updateShot(old,saved,second ? first : null);
+            shots.put(shot.id,shot);
+            ratings.put(shot.id,readRating(shot));
             if (second && old==null && rawOnly>0) rawOnly--;
         } else {
             boolean matched=false;
             for (var entry : shots.entrySet()) {
                 Shot s=entry.getValue();
                 if (second && s.raw==null && s.image.equals(first)) {
-                    Shot pair=new Shot(s.id,s.image,saved);
+                    Shot pair=updateShot(s,s.image,saved);
                     entry.setValue(pair);
                     ratings.put(s.id,readRating(pair));
                     matched=true;
@@ -551,7 +564,7 @@ final class PhotoFolder implements AutoCloseable {
                 }
             }
             if (!matched) {
-                Shot shot=candidate(saved);
+                Shot shot=candidate(saved,null);
                 if (shot==null) rawOnly++;
                 else {
                     shots.put(shot.id,shot);
@@ -643,14 +656,16 @@ final class PhotoFolder implements AutoCloseable {
             .append(",\"unreadStars\":").append(!unreadStars.isEmpty())
             .append(",\"rawOnly\":").append(rawOnly).append(",\"items\":[");
         for (Shot shot : shots.values().stream().sorted(Comparator.comparing(Shot::order)
-                .thenComparing(s->s.image.name())).toList()) {
+                .thenComparing(s->s.raw!=null?s.raw.name():s.image.name())).toList()) {
             if (json.charAt(json.length()-1)!='[') json.append(',');
             Rating mark = ratings.get(shot.id);
             json.append("{\"id\":").append(shot.id).append(",\"name\":");
             appendQuoted(json,shot.image.name());
             if (shot.embedded()) json.append(",\"embedded\":true");
             json.append(",\"rating\":").append(mark.stars).append(",\"pick\":")
-                .append(mark.pick).append(",\"raw\":").append(shot.raw!=null).append('}');
+                .append(mark.pick).append(",\"raw\":").append(shot.raw!=null);
+            if (shot.imageRev!=0) json.append(",\"imageRev\":").append(shot.imageRev);
+            json.append('}');
         }
         return json.append("]}").toString();
     }

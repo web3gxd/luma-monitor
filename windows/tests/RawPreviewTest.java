@@ -55,6 +55,95 @@ public final class RawPreviewTest {
         } catch (IOException expected) {}
     }
 
+    private static long imageRev(String index) {
+        var m=java.util.regex.Pattern.compile("\"imageRev\":([0-9]+)").matcher(index);
+        return m.find()?Long.parseLong(m.group(1)):0;
+    }
+
+    private static HttpServer serve(PhotoFolder f) throws IOException {
+        var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),1);
+        server.createContext("/",ex->{
+            try (ex) { f.serve(ex,ex.getRequestURI().getPath().substring(1)); }
+        });
+        server.start();
+        return server;
+    }
+
+    private static int thumbWidth(HttpServer server) throws Exception {
+        return ImageIO.read(new ByteArrayInputStream(read(server,"thumb:1",200,null))).getWidth();
+    }
+
+    private static void replaceJpeg(Path root) throws Exception {
+        byte[] source=raw(jpeg(240,160),1), first=jpeg(720,360), second=jpeg(240,480);
+        Path raw=Files.write(root.resolve("A.ARW"),source), jpg=Files.write(root.resolve("A.JPG"),first);
+        Files.setLastModifiedTime(jpg,java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000L));
+        try (PhotoFolder f=new PhotoFolder()) {
+            f.open(root);
+            assert f.command("list:0",null).contains("\"id\":1,\"name\":\"A.JPG\",\"rating\":3");
+            var server=serve(f);
+            try {
+                assert thumbWidth(server)==180;
+                Path other=Files.write(root.resolve("B.JPG"),first);
+                Files.setLastModifiedTime(other,java.nio.file.attribute.FileTime.fromMillis(1_700_000_001_000L));
+                Files.write(jpg,second);
+                blocked(f,"rate:1:4:1:3:0");
+                f.open(root);
+                String changed=f.command("list:0",null);
+                assert changed.contains("\"id\":1,\"name\":\"A.JPG\"") : changed;
+                assert changed.indexOf("A.JPG")<changed.indexOf("B.JPG") : changed;
+                long version=imageRev(changed);
+                assert version>0 : changed;
+                assert thumbWidth(server)==90;
+                f.command("rate:1:4:1:3:0",null);
+                f.open(root);
+                assert imageRev(f.command("list:0",null))==version;
+                if (NativeCore.available()) for (boolean partial:List.of(false,true)) {
+                    if (partial) Files.write(jpg,Arrays.copyOf(first,4));
+                    else Files.delete(jpg);
+                    f.open(root);
+                    String single=f.command("list:0",null);
+                    assert single.contains("\"id\":1,\"name\":\"A.ARW\",\"embedded\":true,\"rating\":4,\"pick\":1") : single;
+                    assert single.indexOf("A.ARW")<single.indexOf("B.JPG") && imageRev(single)>version : single;
+                    assert thumbWidth(server)==180;
+                    if (partial) blocked(f,"rate:1:0:0:4:1");
+                    Files.write(jpg,second);
+                    f.open(root);
+                    String restored=f.command("list:0",null);
+                    assert restored.contains("\"id\":1,\"name\":\"A.JPG\",\"rating\":4,\"pick\":1") : restored;
+                    assert imageRev(restored)>imageRev(single) && restored.indexOf("A.JPG")<restored.indexOf("B.JPG");
+                    assert thumbWidth(server)==90;
+                    version=imageRev(restored);
+                }
+                blocked(f,"rate:1:0:0:3:0"); // A tab still editing the original camera rating.
+                assert Arrays.equals(source,Files.readAllBytes(raw));
+                Files.write(raw,raw(first,1));
+                f.open(root);
+                assert !f.command("list:0",null).contains("\"id\":1,");
+                blocked(f,"rate:1:5:1:4:1");
+            } finally { server.stop(0); }
+        }
+    }
+
+    private static void selectedJpeg(Path root) throws Exception {
+        byte[] image=jpeg(240,160);
+        Files.write(root.resolve("A.ARW"),raw(image,1));
+        Path jpg=Files.write(root.resolve("A.JPG"),image);
+        try (PhotoFolder f=new PhotoFolder()) {
+            f.select(List.of(jpg));
+            Files.write(root.resolve("A.JPEG"),image);
+            f.select(List.of(jpg));
+            String ambiguous=f.command("list:0",null);
+            assert ambiguous.contains("\"raw\":false") && !ambiguous.contains("\"id\":1,") : ambiguous;
+            blocked(f,"rate:1:4:1:3:0");
+            Files.delete(jpg);
+            long end=System.nanoTime()+2_000_000_000L;
+            while (System.nanoTime()<end && !f.command("list:0",null).contains("\"items\":[]")) Thread.sleep(20);
+            String hidden=f.command("list:0",null);
+            assert hidden.contains("\"items\":[]") : hidden; // No alternate JPEG or embedded image.
+            assert !Files.exists(root.resolve("A.xmp"));
+        }
+    }
+
     private static void preview(Path root) throws Exception {
         byte[] jpg=jpeg(720,480), original=raw(jpg,6);
         Path file=Files.write(root.resolve("A.ARW"),original);
@@ -67,11 +156,7 @@ public final class RawPreviewTest {
                 return;
             }
             assert index.contains("\"embedded\":true,\"rating\":0") : index;
-            var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),1);
-            server.createContext("/",ex->{
-                try (ex) { f.serve(ex,ex.getRequestURI().getPath().substring(1)); }
-            });
-            server.start();
+            var server=serve(f);
             try {
                 byte[] full=read(server,"image:1",200,"3,0");
                 assert full.length==jpg.length+36;
@@ -101,7 +186,7 @@ public final class RawPreviewTest {
                 assert index.contains("\"id\":1,\"name\":\"A.JPG\",\"rating\":5,\"pick\":1") : index;
                 assert !index.contains("embedded") && index.split("\"id\":").length==2;
                 assert Arrays.equals(read(server,"image:1",200,null),external);
-                assert ImageIO.read(new ByteArrayInputStream(read(server,"thumb:1",200,null))).getWidth()==180;
+                assert thumbWidth(server)==180;
 
                 // Embedded orientation takes precedence. Do not inject a second Exif segment.
                 Path portrait=Files.write(root.resolve("B.ARW"),raw(full,3));
@@ -171,6 +256,8 @@ public final class RawPreviewTest {
         Path root=Files.createTempDirectory("LUMA-preview-");
         try {
             preview(root);
+            replaceJpeg(Files.createDirectory(root.resolve("replace")));
+            selectedJpeg(Files.createDirectory(root.resolve("selected")));
             if (NativeCore.available()) firstFilter(Files.createDirectory(root.resolve("filtered")));
             if (NativeCore.available()) tether(Files.createDirectory(root.resolve("capture")));
             System.out.println("PASS ARW previews, native="+NativeCore.available());
