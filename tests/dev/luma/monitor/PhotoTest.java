@@ -6,6 +6,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -201,7 +202,7 @@ public final class PhotoTest {
         socket.getOutputStream().write(body.array());
     }
 
-    private static void simulate(ServerSocket server) throws IOException {
+    private static void simulate(ServerSocket server, CountDownLatch halfSent) throws IOException {
         try (Socket control = server.accept()) {
             receive(control, 1);
             send(control, 2, bytes(26).putInt(3));
@@ -211,33 +212,137 @@ public final class PhotoTest {
                 receive(control, 6);
                 send(control, 9, bytes(12).putInt(0).putLong(-1));
                 send(control, 10, bytes(11).putInt(0).put(RAW, 0, 7));
+                if (halfSent != null) {
+                    // Interrupt a single EndData body mid-read, not at a packet boundary.
+                    var out = control.getOutputStream();
+                    out.write(bytes(12).putInt(12 + RAW.length - 7).putInt(12).putInt(0).array());
+                    out.write(RAW, 7, RAW.length / 2 - 7);
+                    halfSent.countDown();
+                    try { check(control.getInputStream().read() == -1); }
+                    catch (SocketException reset) { /* Windows may reset a socket with unread data. */ }
+                    return;
+                }
                 send(control, 12, bytes(4 + RAW.length - 7).putInt(0).put(RAW, 7, RAW.length - 7));
                 send(control, 7, bytes(6).putShort((short) 0x2001).putInt(0));
                 receive(control, 6);
-                send(control, 9, bytes(12).putInt(1).putLong(JPEG.length + 1));
+                // A failed object can carry a complete payload. It must not be handed to the writer.
+                send(control, 9, bytes(12).putInt(1).putLong(JPEG.length));
+                send(control, 12, bytes(4 + JPEG.length).putInt(1).put(new byte[JPEG.length]));
+                send(control, 7, bytes(6).putShort((short) 0x2019).putInt(1));
+                receive(control, 6);
+                send(control, 9, bytes(12).putInt(2).putLong(JPEG.length));
+                send(control, 12, bytes(4 + JPEG.length).putInt(2).put(JPEG));
+                send(control, 7, bytes(6).putShort((short) 0x2001).putInt(2));
+                receive(control, 6);
+                send(control, 9, bytes(12).putInt(3).putLong(JPEG.length + 1));
                 check(control.getInputStream().read() == -1);
             }
         }
     }
 
-    private static void wifi() throws Exception {
+    private static void cancelPhoto(Wifi wifi, CountDownLatch halfSent) throws Exception {
+        FutureTask<Void> receive = new FutureTask<>(() -> {
+            try {
+                wifi.readPhoto("cancel.ARW", RAW.length, 7);
+                throw new AssertionError("Partial RAW delivered");
+            } catch (IOException expected) { check(!(expected instanceof Transport.PtpError)); }
+            return null;
+        });
+        new Thread(receive).start();
+        check(halfSent.await(5, TimeUnit.SECONDS) && !receive.isDone());
+        FutureTask<Void> cancel = new FutureTask<>(() -> { wifi.close(); return null; });
+        new Thread(cancel).start();
+        cancel.get(2, TimeUnit.SECONDS);
+        receive.get(2, TimeUnit.SECONDS);
+    }
+
+    private static void wifi(boolean cancel) throws Exception {
         InetAddress local = InetAddress.getByName("127.0.0.1");
         try (ServerSocket server = new ServerSocket(0, 2, local)) {
             server.setSoTimeout(5000);
-            FutureTask<Void> simulation = new FutureTask<>(() -> { simulate(server); return null; });
+            CountDownLatch halfSent = cancel ? new CountDownLatch(1) : null;
+            FutureTask<Void> simulation = new FutureTask<>(() -> { simulate(server, halfSent); return null; });
             new Thread(simulation).start();
             try (Wifi wifi = new Wifi(new InetSocketAddress(local, server.getLocalPort()), UUID.randomUUID())) {
+                if (cancel) {
+                    cancelPhoto(wifi, halfSent);
+                    return;
+                }
                 try (Monitor.PhotoFile file = wifi.readPhoto("frame.ARW", RAW.length, 7)) {
                     check(file.bytes().equals(ByteBuffer.wrap(RAW)) && file.connection()==7);
+                    check(file.bytes().isDirect()==NativeCore.useTransport());
+                    if (file.bytes().isDirect()) {
+                        check(file.bytes().isReadOnly());
+                        // The writer still owns this RAW. No command should reach the camera.
+                        try {
+                            wifi.readPhoto("early.JPG", JPEG.length, 7);
+                            throw new AssertionError("Pending RAW overwritten");
+                        } catch (IOException expected) { check(!(expected instanceof Transport.PtpError)); }
+                        check(file.bytes().equals(ByteBuffer.wrap(RAW)));
+                    }
                 }
-                try { wifi.readPhoto("frame.JPG", JPEG.length, 7); throw new AssertionError(); } catch (IOException expected) { }
+                try {
+                    wifi.readPhoto("busy.JPG",JPEG.length,7);
+                    throw new AssertionError("Busy delivered a file");
+                } catch (Transport.PtpError error) { check(error.code==0x2019); }
+                try (Monitor.PhotoFile file = wifi.readPhoto("frame.JPG", JPEG.length, 7)) {
+                    check(file.bytes().equals(ByteBuffer.wrap(JPEG)) && file.bytes().capacity()==JPEG.length);
+                }
+                try { wifi.readPhoto("bad.JPG", JPEG.length, 7); throw new AssertionError(); } catch (IOException expected) { }
             } finally {
                 simulation.get(6, TimeUnit.SECONDS);
             }
         }
     }
 
+    private static void clearDuringRead() throws Exception {
+        DirectPhotos photos = new DirectPhotos(0);
+        CountDownLatch started = new CountDownLatch(1), resume = new CountDownLatch(1);
+        FutureTask<Monitor.PhotoFile> read = new FutureTask<>(() ->
+            photos.read("frame.JPG", JPEG.length, 7, packet -> {
+                started.countDown();
+                try { check(resume.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new IOException(e); }
+                packet.put(JPEG);
+                return JPEG.length;
+            }));
+        new Thread(read).start();
+        check(started.await(5, TimeUnit.SECONDS));
+        FutureTask<Void> clear = new FutureTask<>(() -> { photos.clear(); return null; });
+        new Thread(clear).start();
+        try {
+            clear.get(2, TimeUnit.SECONDS);
+            try {
+                photos.read("next.JPG", JPEG.length, 7, p -> { throw new AssertionError("Buffer reused"); });
+                throw new AssertionError();
+            } catch (IOException expected) { }
+        } finally { resume.countDown(); }
+        try (var file = read.get(2, TimeUnit.SECONDS)) {
+            check(file.bytes().equals(ByteBuffer.wrap(JPEG)));
+        }
+    }
+
+    private static void largePhoto(DirectPhotos photos, int mib) throws IOException {
+        int size = mib * 1024 * 1024;
+        try (var file = photos.read("test.ARW", size, 1, packet -> {
+            check(packet.isDirect() && packet.capacity() == size);
+            packet.put(size - 1, (byte) mib);
+            return size;
+        })) {
+            check(file.bytes().capacity() == size && file.bytes().get(size - 1) == mib);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("--direct-memory")) {
+            // Run separately under -XX:MaxDirectMemorySize=96m with no retained file handles.
+            DirectPhotos photos = new DirectPhotos(0);
+            largePhoto(photos, 63);
+            largePhoto(photos, 64);
+            System.out.println("Direct RAW resize 63 -> 64 MiB OK");
+            return;
+        }
+        if (Boolean.getBoolean("luma.requireNative")) check(NativeCore.useTransport());
         for (int i = 0; i < RAW.length; i++) RAW[i] = (byte) (i * 13);
         RAW[0] = RAW[1] = 'I';
         RAW[2] = 42;
@@ -245,7 +350,9 @@ public final class PhotoTest {
         queue();
         interruptedPull();
         wia();
-        wifi();
-        System.out.println("Tether queue, WIA packets and PTP/IP loopback OK");
+        wifi(true);
+        wifi(false);
+        clearDuringRead();
+        System.out.println("Tether queue, WIA packets, RAW cancellation and PTP/IP loopback OK, native=" + NativeCore.useTransport());
     }
 }

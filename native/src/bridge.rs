@@ -8,8 +8,8 @@ use crate::{
 use jni::{
     Env, EnvUnowned,
     errors::{Result, ThrowRuntimeExAndDefault},
-    jni_str,
-    objects::{JByteArray, JClass, JIntArray, JLongArray, JString},
+    jni_sig, jni_str,
+    objects::{JByteArray, JByteBuffer, JClass, JIntArray, JLongArray, JString},
 };
 use std::{
     collections::HashMap,
@@ -35,7 +35,7 @@ fn link(id: i64) -> Option<Arc<Link>> {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_luma_monitor_NativeCore_version(_: EnvUnowned, _: JClass) -> i32 {
-    1
+    2
 }
 
 #[cfg(windows)]
@@ -239,8 +239,52 @@ fn send_to_java<'a>(
     Ok(data)
 }
 
+// The host lends the direct buffer for this synchronous call only. Error codes
+// are returned separately so a Busy response cannot publish a partial object.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeCore_receivePhoto<'a>(
+    mut scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: i64,
+    target: JByteBuffer<'a>,
+) -> i32 {
+    scope
+        .with_env(|env| -> Result<_> {
+            let Some(link) = link(id) else {
+                return Ok(-1);
+            };
+            let Ok(size) = env.get_direct_buffer_capacity(&target) else {
+                return Ok(-1);
+            };
+            if !(1..=64 * 1024 * 1024).contains(&size)
+                || env
+                    .call_method(&target, jni_str!("isReadOnly"), jni_sig!("()Z"), &[])?
+                    .z()?
+            {
+                return Ok(-1);
+            }
+            let Ok(ptr) = env.get_direct_buffer_address(&target) else {
+                return Ok(-1);
+            };
+            let Ok(mut session) = link.command.lock() else {
+                return Ok(-1);
+            };
+            // SAFETY: DirectPhotos creates this exact-size writable slice of
+            // allocateDirect memory. It is initialized, exclusive and retained
+            // by the JNI local reference for the entire call. Neither Session
+            // nor its cancellation path retains the slice or its address.
+            let destination = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+            Ok(match session.read_photo(destination) {
+                Ok(()) => 0,
+                Err(Error::Ptp(code)) => i32::from(code) + 1,
+                Err(Error::Io(_)) => -1,
+            })
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 // status[0] is the number of valid bytes or -(PTP response code + 1).
-// Only previews may reuse an array. Full-resolution captures must be exact.
+// Only previews may reuse an array.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_luma_monitor_NativeCore_exchange<'a>(
     mut scope: EnvUnowned<'a>,
@@ -249,7 +293,6 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_exchange<'a>(
     opcode: i32,
     output: JByteArray<'a>,
     params: JIntArray<'a>,
-    photo_bytes: i32,
     grace: i32,
     reuse: JByteArray<'a>,
     status: JIntArray<'a>,
@@ -263,7 +306,6 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_exchange<'a>(
             if n > 5
                 || status.len(env)? != 1
                 || !(0..=u16::MAX as i32).contains(&opcode)
-                || !(0..=64 * 1024 * 1024).contains(&photo_bytes)
                 || (!output.is_null() && output.len(env)? > 4 * 1024 * 1024)
             {
                 return io_failure(env);
@@ -281,32 +323,11 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_exchange<'a>(
                 return io_failure(env);
             };
             let params: &[u32] = bytemuck::cast_slice(&args[..n]);
-            let error = if photo_bytes > 0 {
-                if opcode != 0x1009
-                    || params != [0xffffc001]
-                    || payload.is_some()
-                    || !reuse.is_null()
-                {
-                    return io_failure(env);
-                }
-                let data = JByteArray::new(env, photo_bytes as usize)?;
-                let result = session.read_photo(photo_bytes as usize, &mut |offset, bytes| {
-                    data.set_region(env, offset as i32, bytemuck::cast_slice(bytes))
-                        .map_err(|_| io::Error::other("Запись фото"))
-                });
-                match result {
-                    Ok(()) => {
-                        status.set_region(env, 0, &[photo_bytes])?;
-                        return Ok(data);
-                    }
-                    Err(error) => error,
-                }
-            } else {
+            let error =
                 match session.exchange(opcode as u16, payload.as_deref(), params, grace != 0) {
                     Ok(bytes) => return send_to_java(env, bytes, reuse, &status),
                     Err(error) => error,
-                }
-            };
+                };
             match error {
                 Error::Ptp(code) => {
                     status.set_region(env, 0, &[-1 - i32::from(code)])?;

@@ -14,9 +14,13 @@ try {
         & java.exe -ea "-Djava.library.path=$PWD/build/native" -cp $classes.FullName "dev.luma.monitor.$($test.BaseName)"
         if ($LASTEXITCODE) { throw "$test failed" }
     }
+    & java.exe -ea "-XX:MaxDirectMemorySize=96m" -cp $classes.FullName dev.luma.monitor.PhotoTest --direct-memory
+    if ($LASTEXITCODE) { throw 'Constrained RAW buffer growth failed' }
     if ($JavaOnly) { return }
     if (!(Test-Path -LiteralPath 'build/native/luma_core.dll')) { throw 'Build the Rust core before testing the package' }
-    foreach ($test in 'WifiTest', 'WifiPreviewTest', 'RawPreviewTest') {
+    & java.exe -ea -Xcheck:jni "-Djava.library.path=$PWD/build/native" "-Dluma.requireNative=true" -cp $classes.FullName dev.luma.monitor.PhotoTest
+    if ($LASTEXITCODE) { throw 'Native RAW transfer failed' }
+    foreach ($test in 'WifiTest', 'WifiPreviewTest', 'RawPreviewTest', 'PhotoTest') {
         & java.exe -ea "-Djava.library.path=$PWD/build/native" "-Dluma.disableNative=true" -cp $classes.FullName "dev.luma.monitor.$test"
         if ($LASTEXITCODE) { throw "$test failed on the Java fallback" }
     }

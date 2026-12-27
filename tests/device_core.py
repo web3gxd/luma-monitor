@@ -25,9 +25,13 @@ def build(work, source, apk):
         "tests/dev/luma/monitor/WifiTest.java",
         "android/tests/WifiPreviewTest.java",
         "android/tests/PacketBenchmark.java",
-        "windows/tests/PhotoTransferBenchmark.java",
         "tests/fixtures/PixelCoreBench.java",
     ]
+    # Compile a photo probe against the API of the selected checkout. Early packet
+    # benchmarks predate that probe and only exercise preview transport.
+    photo = source / "windows/tests/PhotoTransferBenchmark.java"
+    if photo.is_file():
+        tests.append(str(photo.resolve()))
     subprocess.run(
         [
             "javac",
@@ -231,17 +235,25 @@ def run(args, work):
                 adb("pull", result, str(work / "graded.rgba"))
                 native_frames.check(work, args.check)
         else:
-            report = adb(
+            runtime = (
                 "shell",
                 f"CLASSPATH={directory}/core.jar",
                 f"LD_LIBRARY_PATH={directory}",
                 "app_process",
                 f"-Djava.library.path={directory}",
-                "/system/bin",
-                "dev.luma.monitor.PixelCoreBench",
             )
+            report = adb(*runtime, "/system/bin", "dev.luma.monitor.PixelCoreBench")
             print(report)
             assert "PASS JNI" in report
+            if (args.source / "windows/tests/PhotoTransferBenchmark.java").is_file():
+                report = adb(
+                    *runtime, "-Dluma.requireNative=true", "/system/bin",
+                    "dev.luma.monitor.PhotoTransferBenchmark", "24", "3",
+                )
+                print(report)
+                assert "bytes=25165824 " in report and "native=true" in report
+            else:
+                print("Skipped photo probe, unavailable in this checkout")
 
 
 if __name__ == "__main__":

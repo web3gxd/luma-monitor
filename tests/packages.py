@@ -48,7 +48,11 @@ def check_arm64(image):
             assert offset + length <= len(image)
             loads += 1
     assert loads
-    for method in ("version", "open", "exchange", "close", "closed"):
+    check_transport(image)
+
+
+def check_transport(image):
+    for method in ("version", "open", "exchange", "receivePhoto", "close", "closed"):
         assert f"Java_dev_luma_monitor_NativeCore_{method}\0".encode() in image, method
 
 
@@ -72,6 +76,10 @@ def check(release, windows_only):
             "runtime/bin/server/jvm.dll",
         ):
             assert f"{NAME}/{name}" in expected, name
+        core = portable.read(f"{NAME}/app/luma_core.dll")
+        check_transport(core)
+        for method in ("NativeCore_inspect", "Thumbnail_render"):
+            assert f"Java_dev_luma_monitor_{method}\0".encode() in core, method
         plugin = "LUMA Selection.lrplugin"
         for name in ("Info.lua", "Import.lua"):
             assert (app / plugin / name).read_bytes() == (ROOT / "windows" / plugin / name).read_bytes(), name

@@ -93,34 +93,11 @@ public final class WinUsb implements Transport, PreviewSource, Monitor.PhotoRead
 
     // Independent from preview/status traffic. The WIA call and its exact-size output
     // slice stay on the COM thread, only the read-only payload crosses to the writer.
-    static final class PhotoBuffer {
-        interface Receive { int into(ByteBuffer target) throws IOException; }
-        private ByteBuffer storage;
-        private ByteBuffer outstanding;
-
-        synchronized Monitor.PhotoFile read(String name, int size, long connection, Receive receive) throws IOException {
-            if (size <= 0 || size > Monitor.MAX_PHOTO_BYTES) throw new IOException("Недопустимый размер фото WIA");
-            if (outstanding!=null) throw new IOException("Предыдущий снимок ещё не записан");
-            int required=RESPONSE_HEADER+size;
-            // Allow small changes in compressed file size without reallocating the entire RAW.
-            if (storage==null || storage.capacity()<required) {
-                int block=1024*1024;
-                storage=ByteBuffer.allocateDirect(RESPONSE_HEADER+(size+block-1)/block*block);
-            }
-            ByteBuffer packet=storage.slice(0,required);
-            if (payloadSize(packet,receive.into(packet))!=size)
-                throw new IOException("Размер снимка не совпал с описанием Sony");
-            ByteBuffer payload=packet.slice(RESPONSE_HEADER,size).asReadOnlyBuffer();
-            outstanding=packet;
-            return new Monitor.PhotoFile(name,payload,connection,()->release(packet));
+    static final class PhotoBuffer extends DirectPhotos {
+        PhotoBuffer() { super(RESPONSE_HEADER); }
+        @Override int payloadSize(ByteBuffer packet, int received) throws IOException {
+            return WinUsb.payloadSize(packet,received);
         }
-
-        private synchronized void release(ByteBuffer packet) {
-            // A repeated close of an older shot cannot release the current one.
-            if (outstanding==packet) outstanding=null;
-        }
-
-        synchronized void clear() { storage=null; }
     }
 
     @Override public Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {

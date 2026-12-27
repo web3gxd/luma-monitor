@@ -42,6 +42,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     private volatile String preview;
     private volatile Preview reader;
     private final PreviewBuffer pool = new PreviewBuffer();
+    private final DirectPhotos photos = new DirectPhotos(0);
     private int received;
 
     // A timeout in the middle of a PTP/IP packet must never leave part of the old
@@ -195,6 +196,18 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
 
     @Override public synchronized Monitor.PhotoFile readPhoto(String name, int size, long connection) throws IOException {
         if (size <= 0 || size > Monitor.MAX_PHOTO_BYTES) throw new IOException("Недопустимый размер фото PTP/IP");
+        if (nativeHandle != 0) {
+            // A local buffer refusal happens before GetObject and leaves the session intact.
+            return photos.read(name, size, connection, packet -> {
+                int result = NativeCore.receivePhoto(nativeHandle, packet);
+                if (result < 0) {
+                    close();
+                    throw new IOException("Соединение с Sony прервано или снимок неполный");
+                }
+                if (result > 0) throw new PtpError(result - 1);
+                return size;
+            });
+        }
         try {
             byte[] bytes=exchange(0x1009, null, new int[]{Monitor.PHOTO_HANDLE}, false, size);
             return new Monitor.PhotoFile(name, bytes, connection);
@@ -210,7 +223,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     private byte[] exchange(int op, byte[] out, int[] params, boolean pooled, int photoBytes) throws IOException {
         if (params.length > 5 || (out != null && out.length > LIMIT)) throw new IOException("Параметры PTP/IP");
         if (nativeHandle != 0) {
-            byte[] data = NativeCore.exchange(nativeHandle, op, out, params, photoBytes,
+            byte[] data = NativeCore.exchange(nativeHandle, op, out, params,
                     reader != null && (pooled || op == 0x9209) ? 1 : 0, pooled ? pool.borrow(0) : null, status);
             if (status[0] < 0) throw new PtpError(-1 - status[0]);
             received = status[0];
@@ -429,7 +442,10 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     }
 
     @Override public void close() {
-        if (nativeHandle != 0) NativeCore.close(nativeHandle);
+        if (nativeHandle != 0) {
+            NativeCore.close(nativeHandle);
+            photos.clear();
+        }
         try { command.close(); } catch (IOException ignored) { }
         try { events.close(); } catch (IOException ignored) { }
         pausePreview();

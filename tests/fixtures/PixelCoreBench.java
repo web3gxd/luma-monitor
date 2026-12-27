@@ -23,7 +23,6 @@ public final class PixelCoreBench {
         System.out.println("ImageDecoder JPEG: " + android.graphics.ImageDecoder.isMimeTypeSupported("image/jpeg"));
         System.setProperty("luma.requireNative","true");
         WifiTest.main(args);
-        PhotoTransferBenchmark.main(new String[]{"24"});
         System.clearProperty("luma.requireNative");
         // Both sender and receiver share one ART process. Allocation figures include both.
         for (boolean legacy : new boolean[]{true,false,false,true}) {
