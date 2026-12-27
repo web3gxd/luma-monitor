@@ -75,7 +75,7 @@ document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'),mask=$('pMask');
-let img=$('pImage'),opening=null,decoding=null,maskLimit=null,scopeMode=null;
+let img=$('pImage'),opening=null,decoding=null,deferred=null,maskLimit=null,scopeMode=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0,unreadStars=false;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
@@ -147,6 +147,7 @@ function releaseThumbnail(id){
     thumbnails.delete(id);
 }
 function renderRoll(){
+    if(document.hidden)return;
     const list=filtered(),pos=list.findIndex(i=>i.id===selected);
     $('pStrip').hidden=!items.length;
     $('pRate').hidden=!items.length;
@@ -271,7 +272,7 @@ function autoReturn(){
     }
 }
 function live(){
-    stopTimer();opening?.controller.abort();opening=null;
+    stopTimer();opening?.controller.abort();opening=deferred=null;
     review=false;
     $('pPhoto').hidden=true;img.removeAttribute('src');
     if(objectUrl)URL.revokeObjectURL(objectUrl);
@@ -283,10 +284,15 @@ function live(){
 async function openShot(shot,automatic=false){
     if(!shot||!studio)return;
     opening?.controller.abort();
+    stopTimer();
+    if(document.hidden){
+        // Keep only the identity. Its separate JPEG may arrive before restore.
+        opening=null;deferred={id:shot.id,automatic};
+        return;
+    }
     const controller=new AbortController();
     const {signal}=controller;
     opening={id:shot.id,controller,automatic};
-    stopTimer();
     let url,next;
     try{
         // Aborting fetch cannot cancel an ongoing 24 MP decode. Only the
@@ -463,7 +469,20 @@ function schedule(delay){
     tick=studio&&folder&&!idle?setTimeout(()=>sync(),delay):null;
 }
 document.addEventListener('visibilitychange',()=>{
-    if(studio&&folder&&(!document.hidden||(!online&&!writeBlocked)))schedule(0);
+    if(!studio||!folder)return;
+    if(document.hidden){
+        if(!online&&!writeBlocked)schedule(0);
+        if(opening){
+            deferred={id:opening.pending??opening.id,automatic:opening.automatic};
+            opening.controller.abort();opening=null;
+        }
+        return;
+    }
+    schedule(0);
+    const target=deferred;deferred=null;
+    const shot=target&&items.find(i=>i.id===target.id);
+    if(shot)openShot(shot,target.automatic);
+    else renderRoll();
 });
 async function sync(choose=false){
     if(!studio||changing||saving||fetching){schedule(200);return;}
@@ -492,7 +511,7 @@ async function sync(choose=false){
         const changed=folder!==data.folder;
         if(choose)$('pFilter').value='all';
         if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
-        const active=opening?.id??(review?selected:null);
+        const active=deferred?.id??opening?.id??(review?selected:null);
         const upgraded=active&&items.some(i=>i.id===active&&i.embedded)
             &&data.items.find(i=>i.id===active&&!i.embedded);
         const ids=new Set(items.map(i=>i.id));
@@ -531,7 +550,7 @@ async function sync(choose=false){
         }else if(changed&&data.rawOnly)notify('ARW без превью · '+data.rawOnly+'. Для просмотра нужен JPEG.');
         controls();
         if(choose&&items.length&&!online&&(changed||!current()))openShot(items[0]);
-        else if(upgraded)openShot(upgraded,opening?.automatic||!!holdTimer);
+        else if(upgraded)openShot(upgraded,deferred?.automatic||opening?.automatic||!!holdTimer);
         else if(index&&review&&!opening&&$('pFilter').value==='best'){
             const best=filtered();
             if(best.length&&!best.includes(current()))openShot(best[0]);
@@ -569,7 +588,7 @@ async function closeStudio(){
     } finally {
         changing=false;panel.inert=false;controls();
     }
-    run++;clearTimeout(tick);stopTimer();opening?.controller.abort();opening=null;
+    run++;clearTimeout(tick);stopTimer();opening?.controller.abort();opening=deferred=null;
     const wasReview=review;
     studio=null;panel.hidden=true;document.body.classList.remove('studio');
     review=clean=false;panel.classList.remove('pClean');

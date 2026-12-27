@@ -21,12 +21,14 @@ mock_sony.PROPS[0x500E] = (6, 1, (1, 2, 3, 4))
 
 
 class StudioCamera(mock_sony.Camera):
+    active = None
     on_receive = None
     shutter_count = 0
 
     def __init__(self):
         super().__init__()
         self.pending = []
+        StudioCamera.active = self
 
     def capture(self):
         photo = JPEG if self.values[0xD249] == 742 else PLAIN
@@ -48,6 +50,42 @@ class StudioCamera(mock_sony.Camera):
                     hook()
                 return 0x2001, self.pending.pop(0)[1]
         return super().call(op, key, payload, frame)
+
+
+def check_background(page, root):
+    # Simulate the camera's own shutter, without triggering a capture through LUMA.
+    camera = StudioCamera.active
+    count = StudioCamera.shutter_count
+    assert not camera.pending
+    page.select_option("#pDelay", "-1")
+    page.evaluate(r"""() => {
+        const original=window.fetch;
+        const test=window.incoming={frames:0,restore(){
+            window.fetch=original;
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }};
+        window.fetch=function(url,...args){
+            if(/^\/photos\?(image|thumb):/.test(url))test.frames++;
+            return original.call(this,url,...args);
+        };
+        Object.defineProperty(document,'hidden',{value:true,configurable:true});
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    for n in range(3):
+        prefix = f"BURST{n:03}"
+        camera.pending.extend([(prefix + ".JPG", JPEG), (prefix + ".ARW", RAW)])
+        end = time.monotonic() + 8
+        while not (root / f"{prefix}.ARW").exists() and time.monotonic() < end:
+            page.wait_for_timeout(40)
+        assert (root / f"{prefix}.ARW").read_bytes() == RAW
+        assert (root / f"{prefix}.JPG").read_bytes() == JPEG
+    assert page.evaluate("incoming.frames") == 0, "Hidden studio requested images"
+    page.evaluate("incoming.restore()")
+    expect(page.locator("#pCaption")).to_contain_text("BURST002.JPG", timeout=10000)
+    expect(page.locator("#pCaption")).to_contain_text("6000 × 4000")
+    assert StudioCamera.shutter_count == count and not camera.pending
+    print("PASS background tethering saves all originals and decodes only on restore", flush=True)
 
 
 def check_drive_swap(p, root):
@@ -240,6 +278,7 @@ def check(p, url, root, ip):
     p.screenshot(path=str(ROOT/'.lab/photo.png'), scale='css')
     check_drive_swap(p, root)
     check_orientation(p, root)
+    check_background(p, root)
     p.click('#pBack')
     expect(p.locator('#studio')).to_be_hidden()
     expect(p.locator('#log')).to_have_attribute('aria-pressed','true')
