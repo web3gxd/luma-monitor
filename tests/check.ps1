@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Bind, [switch]$JavaOnly)
+param([string]$Bind, [switch]$JavaOnly, [switch]$WindowsOnly)
 
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
@@ -15,8 +15,13 @@ try {
         if ($LASTEXITCODE) { throw "$test failed" }
     }
     if ($JavaOnly) { return }
+    if (!(Test-Path -LiteralPath 'build/native/luma_core.dll')) { throw 'Build the Rust core before testing the package' }
+    foreach ($test in 'WifiTest', 'WifiPreviewTest', 'RawPreviewTest') {
+        & java.exe -ea "-Djava.library.path=$PWD/build/native" "-Dluma.disableNative=true" -cp $classes.FullName "dev.luma.monitor.$test"
+        if ($LASTEXITCODE) { throw "$test failed on the Java fallback" }
+    }
     $packageArgs = @()
-    if (!(Test-Path -LiteralPath 'release/LUMA Monitor.apk')) { $packageArgs += '--windows-only' }
+    if ($WindowsOnly -or !(Test-Path -LiteralPath 'release/LUMA Monitor.apk')) { $packageArgs += '--windows-only' }
     & python -B tests/packages.py @packageArgs
     if ($LASTEXITCODE) { throw 'Package verification failed' }
     foreach ($test in 'lightroom_smoke', 'web_smoke', 'render_smoke', 'lifecycle_smoke', 'preferences_smoke', 'export_smoke', 'mobile_smoke', 'studio_smoke') {
@@ -24,7 +29,7 @@ try {
         if ($LASTEXITCODE) { throw "$test failed" }
     }
     if ($Bind) {
-        foreach ($test in 'desktop_smoke', 'reconnect_smoke', 'http_preview_smoke', 'photo_smoke') {
+        foreach ($test in 'desktop_smoke', 'reconnect_smoke', 'http_preview_smoke', 'photo_smoke', 'arw_smoke') {
             & python -B "tests/$test.py" --bind $Bind
             if ($LASTEXITCODE) { throw "$test failed" }
         }

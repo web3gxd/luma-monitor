@@ -11,7 +11,9 @@
 | S-Log2, Resolve 33³, пикинг, графики и чистый кадр | Да | Да |
 | Полноразмерные фото, ARW + JPEG, XMP | — | Да |
 
-**0.5** · Для проверки интерфейса камера и интернет не нужны. Реальная съёмка с ZV-E10 пока требует проверки на устройстве.
+**0.6 Preview** · Ветка `native/rust` добавляет общее ядро Sony PTP/IP и просмотр одиночных ARW на Windows. Для отката остаётся [v0.5](https://github.com/web3gxd/luma-monitor/tree/v0.5) с поддержкой JPEG и пар ARW + JPEG.
+
+Для проверки интерфейса камера и интернет не нужны. Реальная съёмка с ZV-E10 пока требует проверки на устройстве.
 
 ![Видеомонитор с волновой формой и свободным местом под вырез](docs/android.jpg)
 
@@ -58,7 +60,7 @@ USB Streaming на Windows можно выбрать отдельно как в�
 
 ## Сборка
 
-Из корня этого репозитория в PowerShell 7 на Windows x64. Нужны JDK 17 с jpackage в PATH, Visual Studio Build Tools с C++ и Windows SDK. Для APK нужен Android SDK 35 с заданным ANDROID_HOME. При первой сборке Gradle скачает зависимости.
+Из корня этого репозитория в PowerShell 7 на Windows x64. Нужны JDK 17 с jpackage в PATH, Visual Studio Build Tools с C++ и Windows SDK. Понадобится Rust MSVC x64 (проверено на 1.98.1). Для APK нужны Android SDK 35 с заданным ANDROID_HOME, NDK 25.2.9519653 и стандартная библиотека `rustup target add aarch64-linux-android`. Сборка с ядром предназначена для ARM64. При первой сборке Gradle скачает зависимости.
 
 ```powershell
 ./build.ps1
@@ -66,7 +68,7 @@ USB Streaming на Windows можно выбрать отдельно как в�
 
 Флаг `-WindowsOnly` пропускает APK. В `release/` появятся приложение, переносимый архив `LUMA Monitor Windows.zip` и при полной сборке `LUMA Monitor.apk`. Предыдущая сборка остаётся в каталоге, который скрипт печатает при завершении. Тестовая подпись привязана к локальному компьютеру. Для обновления установленного приложения с сохранением данных используй тот же ключ. Не публикуй APK и ключ.
 
-Для сборки только Android с JDK 17 и Android SDK можно выполнить `./gradlew -p android assembleRelease lintDebug`. APK появится в `android/build/outputs/apk/release/`.
+Чтобы собрать только Android с ядром, сначала запусти `./native/build.ps1`, затем `./gradlew -p android -PlumaNative=true assembleRelease lintDebug`. Для контрольной сборки без Rust убери `-PlumaNative=true`. APK появится в `android/build/outputs/apk/release/`.
 
 ## Проверки
 

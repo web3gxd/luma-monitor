@@ -5,6 +5,7 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferByte;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -12,6 +13,8 @@ import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.metadata.IIOMetadataNode;
 import javax.imageio.stream.FileImageInputStream;
+import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
 
 /** Subsample the JPEG first. Rotate only the small preview and copy no metadata into it. */
@@ -21,7 +24,7 @@ final class Thumbnail {
     private static BufferedImage scaled(Path file, ImageReader decoder) throws IOException {
         int width = decoder.getWidth(0), height = decoder.getHeight(0);
         int edge = Math.max(width, height);
-        if (edge > 180) {
+        if (file != null && edge > 180) {
             int w = Math.max(1, Math.round(width * 180f / edge));
             int h = Math.max(1, Math.round(height * 180f / edge));
             var image = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
@@ -40,7 +43,15 @@ final class Thumbnail {
     }
 
     static byte[] read(Path file) throws IOException {
-        try (var in = new FileImageInputStream(file.toFile())) {
+        return read(file, new FileImageInputStream(file.toFile()));
+    }
+
+    static byte[] read(InputStream embedded) throws IOException {
+        return read(null, new MemoryCacheImageInputStream(embedded));
+    }
+
+    private static byte[] read(Path file, ImageInputStream in) throws IOException {
+        try (in) {
             var decoder = ImageIO.getImageReadersByFormatName("JPEG").next();
             try {
                 decoder.setInput(in, true, false);

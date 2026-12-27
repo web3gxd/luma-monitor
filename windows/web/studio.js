@@ -99,9 +99,15 @@ const command=async cmd=>{
     if(writeBlocked&&(data.items||cmd==='end')){writeBlocked=false;showError('');controls();}
     return data;
 };
-const image=async (cmd,signal)=>{
+const image=async (cmd,signal,shot)=>{
     const response=await fetch('/photos?'+cmd,{headers,signal});
+    if(response.status===422)throw Error('В ARW нет доступного JPEG-превью');
     if(!response.ok)throw Error('Снимок недоступен');
+    if(shot?.embedded&&!signal.aborted&&!edits.has(shot.id)){
+        const values=response.headers.get('X-Luma-Mark');
+        const target=items.find(i=>i.id===shot.id&&i.embedded);
+        if(values&&target)[target.rating,target.pick]=values.split(',').map(Number);
+    }
     return URL.createObjectURL(await response.blob());
 };
 const current=()=>items.find(i=>i.id===selected);
@@ -117,7 +123,7 @@ function filtered(){
 function caption(){
     const shot=review&&current();
     const [badge,text]=$('pCaption').children;
-    badge.textContent=shot?(shot.raw?'ARW + JPEG':'JPEG'):waitingSince||!$('warning').hidden?$('badge').textContent:
+    badge.textContent=shot?(shot.embedded?'Превью ARW':shot.raw?'ARW + JPEG':'JPEG'):waitingSince||!$('warning').hidden?$('badge').textContent:
         online?'LIVE':source==='demo'?'ДЕМО':'ПРОСМОТР';
     text.textContent=shot?shot.name+'   '+img.naturalWidth+' × '+img.naturalHeight+
         (shot.rating<0?'   XMP защищён':''):!folder?'Выбери папку съёмки':!online?'Просмотр папки':status?.dest!==17?'Для передачи установи PC+Camera на Sony':'ZV-E10   ·   '+(status.battery>=0?status.battery+'%':'')+'   ·   '+status.photos+' кадров на SD';
@@ -154,6 +160,7 @@ function renderRoll(){
     let slot=0;
     for(const item of visible){
         let button=thumbnails.get(item.id);
+        if(button&&button.title!==item.name){releaseThumbnail(item.id);button=null;}
         if(!button){
             button=document.createElement('button');button.photoId=item.id;
             if(review&&item.id===selected){
@@ -250,7 +257,7 @@ async function saveMarks(only){
         return count;
     }finally{saving=false;renderRoll();}
 }
-function stopTimer(){clearTimeout(holdTimer);$('pCaption').getAnimations({subtree:true}).forEach(a=>a.cancel());}
+function stopTimer(){clearTimeout(holdTimer);holdTimer=null;$('pCaption').getAnimations({subtree:true}).forEach(a=>a.cancel());}
 function autoReturn(){
     stopTimer();
     if(online&&review&&Number(prefs.pDelay)>0){
@@ -273,15 +280,15 @@ async function openShot(shot,automatic=false){
     opening?.controller.abort();
     const controller=new AbortController();
     const {signal}=controller;
-    opening={id:shot.id,controller};
+    opening={id:shot.id,controller,automatic};
     stopTimer();
     let url;
     try{
-        url=await image('image:'+shot.id,signal);
+        url=await image('image:'+shot.id,signal,shot);
         if(signal.aborted)return;
         const next=new Image();next.src=url;
         try{await next.decode();}catch{throw Error('JPEG ещё не готов или повреждён');}
-        if(signal.aborted||!studio||!items.some(i=>i.id===shot.id))return;
+        if(signal.aborted||!studio||!items.some(i=>i.id===shot.id&&i.name===shot.name))return;
         const keep=review&&prefs.pKeep;
         next.id=img.id;next.alt='';
         img.replaceWith(next);img=next;
@@ -438,6 +445,9 @@ async function sync(choose=false){
         const changed=folder!==data.folder;
         if(choose)$('pFilter').value='all';
         if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
+        const active=opening?.id??(review?selected:null);
+        const upgraded=active&&items.some(i=>i.id===active&&i.embedded)
+            &&data.items.find(i=>i.id===active&&!i.embedded);
         const ids=new Set(items.map(i=>i.id));
         if(!changed&&edits.size){
             const previous=new Map(items.map(item=>[item.id,item]));
@@ -471,9 +481,10 @@ async function sync(choose=false){
         if(data.saved){
             delay=40;
             if(data.saved.endsWith('.ARW')&&data.rawOnly)notify('ARW сохранён · ожидаю JPEG');
-        }else if(changed&&data.rawOnly)notify('ARW без JPEG · '+data.rawOnly+'. Для просмотра нужна пара.');
+        }else if(changed&&data.rawOnly)notify('ARW без превью · '+data.rawOnly+'. Для просмотра нужен JPEG.');
         controls();
         if(choose&&items.length&&!online&&(changed||!current()))openShot(items[0]);
+        else if(upgraded)openShot(upgraded,opening?.automatic||!!holdTimer);
         else if(choose&&current())renderRoll();
         else if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
         else renderRoll();
