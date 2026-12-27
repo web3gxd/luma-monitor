@@ -29,7 +29,7 @@ public final class Monitor implements Closeable {
     private final UUID guid;
     // WIA objects must live on a single COM thread, even when WebView changes request threads.
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private Transport device;
+    private volatile Transport device;
     private boolean session;
     private long connection;
     private Properties props;
@@ -56,6 +56,7 @@ public final class Monitor implements Closeable {
     }
 
     public String command(String input) {
+        if ("pausePreview".equals(input) && device instanceof Wifi wifi) wifi.signalPause();
         return serial(() -> {
             if (!visible && !"disconnect".equals(input)) {
                 if ("status".equals(input)) return props == null ? "{\"online\":false}" : props.json();
@@ -227,9 +228,10 @@ public final class Monitor implements Closeable {
 
     void visible(boolean shown) {
         visible = shown;
-        if (!shown) worker.execute(() -> {
-            if (device instanceof Wifi wifi) wifi.pausePreview();
-        });
+        if (!shown && device instanceof Wifi wifi) {
+            wifi.signalPause();
+            worker.execute(wifi::pausePreview);
+        }
     }
 
     void expireBackground() {

@@ -594,7 +594,7 @@ action('inspect',()=>{inspector=!inspector;pressed('inspect',inspector);guides()
 action('freeze',()=>{
     drag=afPoint=null;
     frozen=!frozen;pressed('freeze',frozen);
-    if(frozen){syncPreviewRate();repaint(true);}
+    if(frozen){pauseLive();syncPreviewRate();repaint(true);}
     if(!frozen&&online)resumeLive();
     else {sourceBadge();localControls();}
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));
@@ -937,6 +937,7 @@ function stopLocal() {
 }
 function connected(state) {
     online=state;
+    previewPaused=false;
     if(!state){
         if(frozen){frozen=false;pressed('freeze',false);}
         fps=frames=0;
@@ -1007,7 +1008,12 @@ async function poll(v) {
     }finally{if(polling===v)polling=undefined;}
     pollTimer=setTimeout(()=>poll(v),pending?400:budget.status);
 }
-let wakeFrames=null;
+let wakeFrames=null, previewPaused=false;
+function pauseLive(){
+    if(!online||source!=='wifi'||previewPaused)return;
+    previewPaused=true;
+    request('pausePreview').catch(()=>{});
+}
 function resumeFrames(){
     if(wakeFrames)wakeFrames();
     wakeFrames=null;
@@ -1017,6 +1023,7 @@ function resumeFrames(){
 function resumeLive(){
     if(!online||sleeping||frozen||studio?.review)return;
     liveEpoch++;
+    previewPaused=false;
     waitingSince=fpsTime=performance.now();
     frames=fps=0;
     sourceBadge();localControls();studio?.update();
@@ -1063,7 +1070,7 @@ async function stream(v) {
             clearTimeout(signalTimer);
             // A Sony HTTP stream pushes JPEGs even when we stop pulling them.
             // Close only its preview socket and keep settings and PTP control.
-            if(source==='wifi')request('pausePreview').catch(()=>{});
+            pauseLive();
             await new Promise(r=>{wakeFrames=r;});
             continue;
         }
@@ -1403,7 +1410,7 @@ function visibility(){
     if(pause===sleeping)return;
     sleeping=pause;
     if(sleeping){
-        syncPreviewRate();
+        pauseLive();syncPreviewRate();
         drag=null;
         if(afPoint){afPoint=null;guides();}
         endMeasurement();meterVersion++;clearTimeout(pollTimer);clearTimeout(signalTimer);videoRequest=null;

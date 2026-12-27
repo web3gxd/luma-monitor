@@ -240,12 +240,12 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     private final class Preview {
         final AtomicReference<Jpeg> latest = new AtomicReference<>();
         volatile HttpURLConnection http;
-        volatile boolean usePtp;
+        volatile boolean usePtp, paused;
 
         private HttpURLConnection get(String url) throws IOException {
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
             http = conn;
-            if (reader != this || command.isClosed()) throw new IOException("Соединение закрыто");
+            if (paused || reader != this || command.isClosed()) throw new IOException("Соединение закрыто");
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
             conn.setConnectTimeout(1500);
@@ -279,7 +279,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
                 }
                 String url = preview != null ? preview : "http://" + host + ":60152/liveviewstream";
                 try (DataInputStream stream = new DataInputStream(new BufferedInputStream(get(url).getInputStream()))) {
-                    while (reader == this && !command.isClosed()) {
+                    while (!paused && reader == this && !command.isClosed()) {
                         Jpeg dropped = latest.getAndSet(readFrame(stream, pool));
                         if (dropped != null) pool.recycle(dropped.data);
                     }
@@ -291,6 +291,12 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
                 if (http != null) http.disconnect();
             }
         }
+    }
+
+    // Never block the UI or wait behind a stalled PTP transaction to stop the HTTP reader.
+    void signalPause() {
+        Preview active = reader;
+        if (active != null) active.paused = true;
     }
 
     void pausePreview() {
@@ -355,6 +361,7 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
             background("Sony preview", active::receiveFrames);
             return null;
         }
+        if (active.paused) return null;
         Jpeg frame = active.latest.getAndSet(null);
         if (frame != null) return pool.open(frame.data, 0, frame.length);
         return active.usePtp ? objectFrame() : null;

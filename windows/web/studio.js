@@ -280,6 +280,7 @@ async function openShot(shot,automatic=false){
         maskLimit=scopeMode=null;
         if(objectUrl)URL.revokeObjectURL(objectUrl);
         objectUrl=url;url=null;review=true;selected=shot.id;
+        pauseLive();
         $('pPhoto').hidden=false;
         if(!keep){scale=1;tx=ty=0;}
         position();renderRoll();redraw();

@@ -18,6 +18,9 @@ from reconnect_smoke import until
 
 class Camera(mock_sony.Camera):
     sessions = moves = object_frames = 0
+    hold_status = False
+    stalled = threading.Event()
+    release = threading.Event()
 
     def call(self, op, key, payload, frame):
         if op == 0x1002:
@@ -28,6 +31,9 @@ class Camera(mock_sony.Camera):
             Camera.object_frames += 1
         code, data = super().call(op, key, payload, frame)
         if op == 0x9209:
+            if Camera.hold_status:
+                Camera.stalled.set()
+                Camera.release.wait(3.5)
             url = f"http://{args.bind}:60152/liveviewstream"
             prop = pack("<HHBBB", 0xD278, 0xffff, 0, 1, 0) + mock_sony.string(url) + b"\x00"
             data = pack("<Q", len(mock_sony.PROPS)+1) + data[8:] + prop
@@ -111,6 +117,23 @@ def check(page, url):
         assert Preview.frames > before and Preview.active == 1 and Preview.opened == opened+1
         assert Camera.sessions == 1 and not Camera.moves and not Camera.object_frames
     page.click("#pBack")
+    # The HTTP reader must not wait behind a stalled status or shutter command.
+    Camera.hold_status = True
+    page.evaluate("clearTimeout(pollTimer); void poll(version)")
+    assert Camera.stalled.wait(3), "Could not hold camera status"
+    try:
+        page.wait_for_timeout(150)
+        page.evaluate("Object.defineProperty(document,'hidden',{value:true,configurable:true});visibility()")
+        page.wait_for_timeout(650)
+        before = Preview.frames
+        page.wait_for_timeout(800)
+        print("blocked PTP, frames in background:", Preview.frames-before, flush=True)
+        assert Preview.active == 0 and Preview.frames == before, "HTTP runs behind blocked status"
+    finally:
+        Camera.release.set()
+    page.evaluate("delete document.hidden;visibility()")
+    until(page, "online&&!sleeping&&!$('still').disabled&&performance.now()-frameTime<300")
+    assert Preview.active == 1 and Camera.sessions == 1 and not Camera.moves
     page.click("#source")
     page.click("#disconnect")
     until(page, "!online")
