@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socketserver
@@ -52,6 +53,9 @@ def build(work, usb, recovery):
     replace(JAVA / "MainActivity.java", "web.loadUrl(LocalPage.HOME);",
             "WebView.setWebContentsDebuggingEnabled(true); web.loadUrl(LocalPage.HOME);")
     replace(JAVA / "AndroidBridge.java", "private boolean written;", """private boolean written;
+        @JavascriptInterface public double observedRate() {
+            return activity.getWindowManager().getDefaultDisplay().getRefreshRate();
+        }
         @JavascriptInterface public String allocated() {
             return android.os.Debug.getRuntimeStat("art.gc.bytes-allocated");
         }
@@ -241,6 +245,62 @@ class Pixel:
         assert (Fixture.opened, Fixture.closed, Fixture.controls) == (2, 2, 0)
         print("PASS second renderer loss stopped without a restart loop", flush=True)
 
+    def present_times(self, mode, scopes):
+        # SurfaceFlinger reports window updates, including UI changes, not a sensor timestamp.
+        layers = self.shell("dumpsys SurfaceFlinger --list | grep 'VRI-" + PACKAGE + "/'")
+        layer = re.search(r"VRI-dev\.luma\.monitor\.pixelqa/dev\.luma\.monitor\.MainActivity#\d+", layers)
+        if not layer:
+            raise RuntimeError("Pixel window layer unavailable")
+        raw = self.shell("dumpsys SurfaceFlinger --latency '" + layer[0] + "'")
+        timestamps = [int(row.split()[1]) for row in raw.splitlines()[1:] if len(row.split()) == 3]
+        valid = [t for t in timestamps if 0 < t < 2**62]
+        gaps = [(b-a)/1e6 for a,b in zip(valid, valid[1:]) if b > a]
+        if len(gaps) < 20:
+            raise RuntimeError("Insufficient SurfaceFlinger presentation timestamps")
+        print("PRESENT", mode, scopes, json.dumps(dict(
+            intervals=len(gaps), within_1ms=sum(abs(t-1000/30) <= 1 for t in gaps),
+            max_ms=round(max(gaps), 2), fps=round(1000*len(gaps)/sum(gaps), 2))), flush=True)
+
+    def cadence(self, seconds, work):
+        self.js("window.applyRate=syncPreviewRate;window.readFrame=readLiveFrame;true")
+        for mode in ("stock", "auto", "auto", "stock", "slow"):
+            self.guard()
+            self.js("""syncPreviewRate=applyRate;readLiveFrame=readFrame;
+                       $('performance').value='high';refreshOptions();true""")
+            if mode == "stock":
+                self.js("syncPreviewRate=()=>{};Android.previewRate(false);rateHint=false;true")
+            elif mode == "slow":
+                self.js("""readLiveFrame=async use=>{
+                    const f=await readFrame(use);await new Promise(r=>setTimeout(r,20));return f;
+                };true""")
+            time.sleep(3)
+            self.js("toggleSide(true);true")
+            print("BEGIN", mode, self.js("[fps,rateHint,Android.observedRate()]"), flush=True)
+            for _ in range(3):
+                time.sleep(4.5)
+                self.guard()
+                self.present_times(mode, "hidden")
+            self.js("toggleSide(false);true")
+            time.sleep(1)
+            self.sample("high", True, seconds, work, resume=True)
+            self.present_times(mode, "wave")
+            if mode == "auto":
+                self.js("$('phoneMenu').click();true")
+                time.sleep(.7)
+                assert self.js("dialog.open&&!rateHint")
+                self.js("dialog.close();true")
+                time.sleep(.9)
+                self.js("$('freeze').click();true")
+                time.sleep(.7)
+                assert self.js("frozen&&!rateHint")
+                self.js("$('freeze').click();true")
+                time.sleep(2)
+            else:
+                assert self.js("!rateHint")
+        self.js("readLiveFrame=readFrame;syncPreviewRate=applyRate;demo().then(()=>true)")
+        assert self.js("!online&&!rateHint")
+        print("PASS menu, freeze, reduced throughput and disconnect release the display request", flush=True)
+
     def check_damaged_frame(self):
         self.guard()
         result = self.js("""(async()=>{
@@ -338,6 +398,7 @@ class Pixel:
                               p99_ms=round(gaps[int(.99*len(gaps))], 2), max_ms=round(max(gaps), 2),
                               over100ms=sum(value > 100 for value in gaps),
                               battery_begin_C=temperature, battery_end_C=after_temperature,
+                              hint_30=self.js("rateHint"), window_hz=round(self.js("Android.observedRate()"),1),
                               cores=round((c1-c0)/(t1-t0), 3), java_bytes_per_frame=round((after-allocated)/len(times)),
                               java_gc=end_gc-gc, received=delivered, **power(work/"power.pb"))), flush=True)
 
@@ -347,6 +408,7 @@ if __name__ == "__main__":
     parser.add_argument("--serial", required=True, help="Explicit ADB target. Leave the test phone on its launcher.")
     parser.add_argument("--usb-replay", nargs="?", const="sony", choices=("sony", "jpeg"),
                         help="Replay USB packets with the Sony envelope (default) or bare JPEG")
+    parser.add_argument("--cadence", action="store_true", help="High, Pixel window A/B with SurfaceFlinger")
     parser.add_argument("--compare", action="store_true", help="Measure the old route too, then repeat in reverse order")
     parser.add_argument("--profiles", nargs="+", choices=("light", "medium", "high"), default=["medium"])
     parser.add_argument("--recovery", choices=("foreground", "background"),
@@ -360,6 +422,8 @@ if __name__ == "__main__":
         parser.error("Leave assertions enabled and select a 5–60 second sample")
     if args.recovery and args.resolve:
         parser.error("Use separate runs for renderer termination and color verification")
+    if args.cadence and (args.compare or args.recovery or args.resolve or args.sustain != 1):
+        parser.error("Use a separate run for --cadence")
     phone = Pixel(args.serial)
     phone.guard(home=True)
     (ROOT / "build").mkdir(exist_ok=True)
@@ -367,6 +431,9 @@ if __name__ == "__main__":
         work = Path(directory)
         apk = build(work, args.usb_replay, args.recovery)
         phone.attach(apk, start_fixture(cleanup), cleanup)
+        if args.cadence:
+            phone.cadence(args.seconds, work)
+            raise SystemExit(0)
         runs = [(profile, True) for profile in args.profiles]
         if args.compare:
             runs = [(profile, route) for profile in args.profiles for route in (True, False)]
