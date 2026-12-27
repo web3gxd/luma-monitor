@@ -3,6 +3,7 @@
 use reference::Settings;
 use wgpu::{util::DeviceExt, *};
 
+pub mod output;
 pub mod reference;
 pub mod scopes;
 

@@ -1,5 +1,6 @@
 //! Compare the existing extra RGBA upload with decoding into two recycled staging buffers.
-//! Only the benchmark waits after each pair. The monitor shader has no synchronous readback.
+//! The benchmark waits after each pair, or on every frame for latency sampling.
+//! The monitor shader has no synchronous readback.
 use super::{Monitor, Result, Scene};
 #[cfg(target_os = "android")]
 use crate::android::Decoder;
@@ -152,24 +153,28 @@ pub fn test(
         .device
         .features()
         .contains(Features::MAPPABLE_PRIMARY_BUFFERS);
-    let staging = [0, 1].map(|_| {
-        lab.device.create_buffer(&BufferDescriptor {
-            label: Some("JPEG staging"),
-            size,
-            usage: BufferUsages::MAP_WRITE
-                | if mapped {
-                    BufferUsages::STORAGE
-                } else {
-                    BufferUsages::COPY_SRC
-                },
-            mapped_at_creation: true,
+    let sync_each = replay.is_some_and(|s| s.starts_with("sync-"));
+    let replay = replay.map(|s| s.strip_prefix("sync-").unwrap_or(s));
+    let staging = (replay != Some("copy")).then(|| {
+        [0, 1].map(|_| {
+            lab.device.create_buffer(&BufferDescriptor {
+                label: Some("JPEG staging"),
+                size,
+                usage: BufferUsages::MAP_WRITE
+                    | if mapped {
+                        BufferUsages::STORAGE
+                    } else {
+                        BufferUsages::COPY_SRC
+                    },
+                mapped_at_creation: true,
+            })
         })
     });
     let storage = if mapped {
         Some(Monitor::from_mapped(
             &lab.device,
             &lab.queue,
-            &staging,
+            staging.as_ref().ok_or("missing mapped slots")?,
             w,
             h,
             rgb,
@@ -180,11 +185,34 @@ pub fn test(
     let monitor = storage.as_ref().unwrap_or(&scene.monitor);
     let (tx, rx) = sync_channel(2);
     let count = iterations.max(2).next_multiple_of(2);
+    let mode = replay.and_then(|m| m.split(':').next());
+    let size = match mode {
+        Some("present") => Some([w, h]),
+        Some("fit") if cfg!(target_os = "android") => Some([2424, 1080]),
+        Some("fit") => Some([2880, 1920]),
+        _ => None,
+    };
+    let sink = size
+        .map(|[x, y]| crate::presentation::Sink::new(x, y))
+        .transpose()?;
+    let mut output = sink
+        .as_ref()
+        .zip(size)
+        .map(|(s, dims)| crate::presentation::connect(scene, s, dims, false))
+        .transpose()?;
+    if let Some(view) = &output {
+        println!("present_size={size:?} direct={}", view.is_direct());
+    }
     let mut camera = replay
-        .and_then(|m| m.strip_prefix("ptp:").or_else(|| m.strip_prefix("direct:")))
+        .and_then(|m| {
+            m.strip_prefix("ptp:")
+                .or_else(|| m.strip_prefix("direct:"))
+                .or_else(|| m.strip_prefix("present:"))
+                .or_else(|| m.strip_prefix("fit:"))
+        })
         .map(open_fixture)
         .transpose()?;
-    let replay = if camera.is_some() || mapped {
+    let replay = if camera.is_some() || mapped || output.is_some() {
         Some("wave")
     } else {
         replay
@@ -201,7 +229,9 @@ pub fn test(
         let mut decode = Vec::with_capacity(count as usize);
         let mut submit = Vec::with_capacity(count as usize);
         let mut network = Vec::with_capacity(if camera.is_some() { count as usize } else { 0 });
-        let mut completed = Vec::with_capacity(network.capacity() / 2);
+        let mut acquired = Vec::with_capacity(if output.is_some() { count as usize } else { 0 });
+        let mut completed = Vec::with_capacity(count as usize);
+        let mut scoped = Vec::with_capacity((count / 6 + 1) as usize);
         monitor.configure(&lab.queue, options);
         let mut start = Instant::now();
         for i in 0..count + 4 {
@@ -212,7 +242,15 @@ pub fn test(
                 }
                 start = Instant::now();
             }
+            let acquire_start = Instant::now();
+            let screen = output
+                .as_mut()
+                .map(|view| crate::presentation::acquire(view, &lab.device))
+                .transpose()?;
             let requested = Instant::now();
+            if i >= 4 && screen.is_some() {
+                acquired.push((requested - acquire_start).as_secs_f64() * 1000.);
+            }
             let frame = if let Some(session) = camera.as_mut() {
                 let frame = next_preview(session, i)?;
                 if i >= 4 {
@@ -224,8 +262,8 @@ pub fn test(
             };
             let t = Instant::now();
             let index = (i % 2) as usize;
-            let slot = &staging[index];
-            if direct {
+            let slot = staging.as_ref().filter(|_| direct).map(|pair| &pair[index]);
+            if let Some(slot) = slot {
                 let mut mapped = slot.get_mapped_range_mut(..)?;
                 decoder.decode(frame, w, h, mapped.slice(..))?;
                 drop(mapped);
@@ -235,7 +273,7 @@ pub fn test(
             }
             let decoded = Instant::now();
             let mut encoder = lab.device.create_command_encoder(&Default::default());
-            if direct && !mapped {
+            if let Some(slot) = slot.filter(|_| !mapped) {
                 encoder.copy_buffer_to_texture(
                     TexelCopyBufferInfo {
                         buffer: slot,
@@ -252,15 +290,24 @@ pub fn test(
                     scene.input.size(),
                 );
             }
-            monitor.draw_slot(&mut encoder, &scene.view, index, None);
-            if with_wave && i % 6 == 0 {
+            if let Some(screen) = &screen {
+                screen.draw(&mut encoder, monitor, index);
+            } else {
+                monitor.draw_slot(&mut encoder, &scene.view, index, None);
+            }
+            let wave = with_wave && i % 6 == 0;
+            if wave {
                 monitor.scopes.encode_slot(&mut encoder, true, index, None);
             }
             lab.queue.submit([encoder.finish()]);
+            if let (Some(screen), Some(sink)) = (screen, &sink) {
+                screen.present(&lab.queue);
+                sink.consume(false)?;
+            }
             // Do not remap an in-flight buffer. Keep the last pair on the GPU
             // until both slots have been checked against the reference.
-            let recycle = direct && (!mapped || i < count + 2);
-            if recycle {
+            let recycle = slot.filter(|_| !mapped || i < count + 2);
+            if let Some(slot) = recycle {
                 let tx = tx.clone();
                 slot.map_async(MapMode::Write, .., move |r| {
                     let _ = tx.send(r);
@@ -270,14 +317,20 @@ pub fn test(
                 decode.push((decoded - t).as_secs_f64() * 1000.);
                 submit.push(decoded.elapsed().as_secs_f64() * 1000.);
             }
-            if i % 2 == 1 {
+            if sync_each || i % 2 == 1 {
                 lab.wait()?;
-                if recycle {
+                if recycle.is_some() {
                     rx.try_recv()??;
-                    rx.try_recv()??;
+                    if !sync_each {
+                        rx.try_recv()??;
+                    }
                 }
-                if camera.is_some() && i >= 4 {
-                    completed.push(requested.elapsed().as_secs_f64() * 1000.);
+                if replay.is_some() && i >= 4 {
+                    let elapsed = requested.elapsed().as_secs_f64() * 1000.;
+                    completed.push(elapsed);
+                    if wave {
+                        scoped.push(elapsed);
+                    }
                 }
             }
             if replay.is_some() && i >= 4 {
@@ -290,13 +343,37 @@ pub fn test(
                 }
             }
         }
-        if replay.is_some() {
-            println!(
-                "replay_frames={count} late={missed} elapsed_s={:.4}",
-                start.elapsed().as_secs_f64()
-            );
+        if output.is_some() {
+            lab.wait()?;
+            println!("presented={count}");
         }
-        let wall = start.elapsed().as_secs_f64() * 1000. / f64::from(count);
+        let elapsed = start.elapsed().as_secs_f64();
+        if replay.is_some() {
+            println!("replay_frames={count} late={missed} elapsed_s={elapsed:.4}");
+            let sample = if sync_each { "all" } else { "second" };
+            let total = median(&mut completed);
+            println!(
+                "sample={sample} measurements={} gpu_done_ms={total:.4} gpu_done_p95_ms={:.4}",
+                completed.len(),
+                completed[completed.len() * 95 / 100]
+            );
+            if !acquired.is_empty() {
+                println!(
+                    "acquire_ms={:.4} acquire_p95_ms={:.4}",
+                    median(&mut acquired),
+                    acquired[acquired.len() * 95 / 100]
+                );
+            }
+            if !scoped.is_empty() {
+                println!(
+                    "wave_frames={} wave_done_ms={:.4} wave_done_p95_ms={:.4}",
+                    scoped.len(),
+                    median(&mut scoped),
+                    scoped[scoped.len() * 95 / 100]
+                );
+            }
+        }
+        let wall = elapsed * 1000. / f64::from(count);
         let dec = median(&mut decode);
         let enqueue = median(&mut submit);
         println!(
@@ -306,15 +383,19 @@ pub fn test(
             session
                 .exchange(0x1003, None, &[], false)
                 .map_err(|e| format!("close: {e:?}"))?;
-            let transport = median(&mut network);
-            let total = median(&mut completed);
             println!(
-                "ptp_frames={count} transport_ms={transport:.4} gpu_done_ms={total:.4} gpu_done_p95_ms={:.4}",
-                completed[completed.len() * 95 / 100]
+                "ptp_frames={count} transport_ms={:.4}",
+                median(&mut network)
             );
         }
         if mapped {
-            check_mapped(scene, monitor, &staging, &mut rgba, options)?;
+            check_mapped(
+                scene,
+                monitor,
+                staging.as_ref().ok_or("missing mapped slots")?,
+                &mut rgba,
+                options,
+            )?;
         } else if scene.capture(&Settings::default())? != rgba {
             return Err("JPEG staging changed frame bytes".into());
         }

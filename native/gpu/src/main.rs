@@ -1,4 +1,4 @@
-//! Standalone probe for the exact shared shaders. No camera, microphone, window or JVM.
+//! Standalone probe for the shared shaders. No camera, microphone, visible UI or JVM.
 use luma_render::{
     COLOR, Monitor,
     reference::{self, Settings},
@@ -13,6 +13,12 @@ use wgpu::*;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(windows)]
+mod hidden;
+#[cfg(any(windows, target_os = "android"))]
+mod presentation;
+#[cfg(target_os = "android")]
+mod reader;
 #[cfg(any(windows, target_os = "android"))]
 mod transfer;
 #[cfg(windows)]
@@ -30,6 +36,8 @@ enum Work {
 }
 
 struct Lab {
+    instance: Instance,
+    adapter: Adapter,
     device: Device,
     queue: Queue,
     timing: bool,
@@ -78,6 +86,8 @@ impl Lab {
             features.contains(Features::TIMESTAMP_QUERY)
         );
         Ok(Self {
+            instance,
+            adapter,
             device,
             queue,
             timing: features.contains(Features::TIMESTAMP_QUERY),
@@ -149,7 +159,11 @@ impl<'a> Scene<'a> {
             })
         };
         let input = texture(TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
-        let target = texture(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+        let target = texture(
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::TEXTURE_BINDING,
+        );
         let view = target.create_view(&Default::default());
         let layout = TexelCopyBufferLayout {
             offset: 0,
@@ -410,7 +424,14 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
     #[cfg(any(windows, target_os = "android"))]
     if let Some(mode) = replay {
         let scene = Scene::new(lab, 1024, 576, fs::read(dir.join("frame.rgba"))?, &rgb);
-        let options = if mode == "clean" { &grade } else { &peak };
+        if mode == "surface" {
+            return presentation::check(&scene, &peak);
+        }
+        let options = if matches!(mode, "clean" | "sync-clean") {
+            &grade
+        } else {
+            &peak
+        };
         return transfer::test(
             &scene,
             &rgb,
@@ -479,7 +500,7 @@ fn main() -> Result<()> {
     let backend = match args.next().as_deref() {
         Some("dx12") => Backends::DX12,
         Some("vulkan") => Backends::VULKAN,
-        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|direct|ptp:port|direct:port]".into()),
+        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|direct|surface|present|fit|ptp:port|direct:port|present:port|fit:port]".into()),
     };
     let dir = PathBuf::from(args.next().ok_or("missing fixture directory")?);
     let n = args
@@ -493,6 +514,7 @@ fn main() -> Result<()> {
     let replay = args.next();
     let mapped = replay
         .as_deref()
+        .map(|s| s.strip_prefix("sync-").unwrap_or(s))
         .is_some_and(|m| m == "direct" || m.starts_with("direct:"));
     run(
         &pollster::block_on(Lab::init(backend, mapped))?,
