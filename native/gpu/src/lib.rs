@@ -3,6 +3,7 @@
 use reference::Settings;
 use wgpu::{util::DeviceExt, *};
 
+pub mod cube;
 #[cfg(any(windows, target_os = "android"))]
 pub mod live;
 pub mod output;
@@ -24,7 +25,7 @@ const PROGRAM: &str = concat!(
     include_str!("scopes.wgsl")
 );
 
-fn shader_source(size: Option<(u32, u32)>) -> String {
+fn shader_source(size: Option<(u32, u32)>, imported: bool) -> String {
     let source = if let Some((w, h)) = size {
         format!(
             "const SIZE = vec2u({w}u, {h}u);\n{}",
@@ -33,7 +34,12 @@ fn shader_source(size: Option<(u32, u32)>) -> String {
     } else {
         include_str!("texture.wgsl").to_owned()
     };
-    source + "\n" + PROGRAM
+    let grade = if imported {
+        include_str!("cube.wgsl")
+    } else {
+        "fn grade(p: vec2u) -> vec3f { return primary(p); }"
+    };
+    source + "\n" + PROGRAM + "\n" + grade
 }
 
 impl Input<'_> {
@@ -52,13 +58,34 @@ pub struct Monitor {
     pipeline: RenderPipeline,
     bindings: [BindGroup; 2],
     settings: Buffer,
+    custom: Option<(Buffer, BindGroup)>,
     pub scopes: scopes::Scopes,
 }
 
 impl Monitor {
     /// All resources survive across frames. No queues, readbacks or per-frame allocation here.
     pub fn new(device: &Device, queue: &Queue, frame: &TextureView, rgb: &[u8]) -> Self {
-        Self::build(device, queue, Input::Texture(frame), rgb)
+        Self::build(device, queue, Input::Texture(frame), rgb, None)
+    }
+
+    /// Build the optional second grade only when a file is selected.
+    pub fn with_cube(
+        device: &Device,
+        queue: &Queue,
+        frame: &TextureView,
+        rgb: &[u8],
+        cube: &cube::Cube,
+    ) -> Self {
+        Self::build(device, queue, Input::Texture(frame), rgb, Some(cube))
+    }
+
+    /// Change strength without changing bindings, uploading a new LUT or
+    /// compiling a new shader. Default at import is 100 percent.
+    pub fn set_amount(&self, queue: &Queue, percent: u8) -> Result<(), &'static str> {
+        let (params, _) = self.custom.as_ref().ok_or("no user cube loaded")?;
+        let amount = f32::from(percent.min(100)) / 100.;
+        queue.write_buffer(params, 12, &amount.to_le_bytes());
+        Ok(())
     }
 
     /// The caller must unmap a slot before encoding commands which read it.
@@ -95,33 +122,19 @@ impl Monitor {
             queue,
             Input::Mapped(slots, width, height),
             rgb,
+            None,
         ))
     }
 
-    fn build(device: &Device, queue: &Queue, input: Input<'_>, rgb: &[u8]) -> Self {
+    fn build(
+        device: &Device,
+        queue: &Queue,
+        input: Input<'_>,
+        rgb: &[u8],
+        imported: Option<&cube::Cube>,
+    ) -> Self {
         let table = reference::resolve_table(rgb);
-        let lut = device
-            .create_texture_with_data(
-                queue,
-                &TextureDescriptor {
-                    label: Some("Resolve 33³"),
-                    size: Extent3d {
-                        width: 33,
-                        height: 33,
-                        depth_or_array_layers: 33,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D3,
-                    format: TextureFormat::Rgba16Float,
-                    usage: TextureUsages::TEXTURE_BINDING,
-                    texture_binding_view_dimension: None,
-                    view_formats: &[],
-                },
-                util::TextureDataOrder::LayerMajor,
-                &table,
-            )
-            .create_view(&Default::default());
+        let lut = cube::volume(device, queue, "Resolve 33³", 33, &table);
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -138,7 +151,7 @@ impl Monitor {
         };
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("monitor and scopes"),
-            source: ShaderSource::Wgsl(shader_source(size).into()),
+            source: ShaderSource::Wgsl(shader_source(size, imported.is_some()).into()),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("monitor"),
@@ -185,9 +198,23 @@ impl Monitor {
                 ],
             })
         });
-        let scopes = scopes::Scopes::new(device, &shader, &input, &lut, &sampler, &settings);
+        let resources = imported.map(|cube| cube.upload(device, queue));
+        let scopes = scopes::Scopes::new(
+            device,
+            &shader,
+            &input,
+            &lut,
+            &sampler,
+            &settings,
+            resources.as_ref(),
+        );
+        let custom = resources.map(|r| {
+            let group = r.bind(device, &pipeline.get_bind_group_layout(1));
+            (r.params, group)
+        });
         Self {
             pipeline,
+            custom,
             bindings,
             settings,
             scopes,
@@ -230,6 +257,9 @@ impl Monitor {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings[slot], &[]);
+        if let Some((_, group)) = &self.custom {
+            pass.set_bind_group(1, group, &[]);
+        }
         pass.draw(0..3, 0..1);
     }
 }

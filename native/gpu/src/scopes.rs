@@ -12,6 +12,7 @@ pub struct Scopes {
     histogram: [wgpu::BindGroup; 2],
     waveform: [wgpu::BindGroup; 2],
     bins: wgpu::Buffer,
+    custom: Option<wgpu::BindGroup>,
 }
 
 impl Scopes {
@@ -22,6 +23,7 @@ impl Scopes {
         lut: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         settings: &wgpu::Buffer,
+        imported: Option<&crate::cube::Resources>,
     ) -> Self {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Graded scopes"),
@@ -73,8 +75,10 @@ impl Scopes {
                 })
             })
         };
+        let custom = imported.map(|r| r.bind(device, &pipeline.get_bind_group_layout(1)));
         Self {
             pipeline,
+            custom,
             histogram: bind(HIST_BINS),
             waveform: bind(WORDS),
             bins,
@@ -114,6 +118,9 @@ impl Scopes {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, binding, &[]);
+        if let Some(group) = &self.custom {
+            pass.set_bind_group(1, group, &[]);
+        }
         pass.dispatch_workgroups(256 / 16, 144 / 8, 1);
     }
 
@@ -173,18 +180,20 @@ mod tests {
             valid::{Capabilities, ValidationFlags, Validator},
         };
         for size in [None, Some((1024, 576)), Some((1280, 720))] {
-            let shader = crate::shader_source(size);
-            let module = naga::front::wgsl::parse_str(&shader)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
-                .validate(&module)
-                .unwrap();
-            let cs = module
-                .entry_points
-                .iter()
-                .find(|e| e.name == "cs_main")
-                .unwrap();
-            assert_eq!(cs.workgroup_size, [16, 8, 1]);
+            for custom in [false, true] {
+                let shader = crate::shader_source(size, custom);
+                let module = naga::front::wgsl::parse_str(&shader)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&module)
+                    .unwrap();
+                let cs = module
+                    .entry_points
+                    .iter()
+                    .find(|e| e.name == "cs_main")
+                    .unwrap();
+                assert_eq!(cs.workgroup_size, [16, 8, 1]);
+            }
         }
     }
 

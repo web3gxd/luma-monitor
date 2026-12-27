@@ -86,19 +86,19 @@ pub fn resolve_table(rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-fn resolve(rgb: [f32; 3], lut: &[u8]) -> [f32; 3] {
-    let coords = rgb.map(|c| c * (N - 1) as f32);
-    let [x, y, z] = coords.map(|c| (c as usize).min(N - 2));
+pub(super) fn sample(rgb: [f32; 3], lut: &[u8], n: usize) -> [f32; 3] {
+    let coords = rgb.map(|c| c * (n - 1) as f32);
+    let [x, y, z] = coords.map(|c| (c as usize).min(n - 2));
     let [dx, dy, dz] = [
         coords[0] - x as f32,
         coords[1] - y as f32,
         coords[2] - z as f32,
     ];
-    let base = (x + N * (y + N * z)) * 8;
+    let base = (x + n * (y + n * z)) * 8;
     let mut out = [0.0; 3];
     for (ox, wx) in [(0, 1.0 - dx), (8, dx)] {
-        for (oy, wy) in [(0, 1.0 - dy), (8 * N, dy)] {
-            for (oz, wz) in [(0, 1.0 - dz), (8 * N * N, dz)] {
+        for (oy, wy) in [(0, 1.0 - dy), (8 * n, dy)] {
+            for (oz, wz) in [(0, 1.0 - dz), (8 * n * n, dz)] {
                 let offset = base + ox + oy + oz;
                 for (i, c) in out.iter_mut().enumerate() {
                     let j = offset + 2 * i;
@@ -110,14 +110,13 @@ fn resolve(rgb: [f32; 3], lut: &[u8]) -> [f32; 3] {
     out
 }
 
-fn grade(src: &[u8], lut: &[u8], profile: u32) -> [u8; 3] {
-    let rgb = [src[0], src[1], src[2]];
-    if profile == 0 {
-        return rgb;
-    }
-    let input = rgb.map(|c| f32::from(c) / 255.0);
-    let color = if profile == 3 {
-        resolve(input, lut)
+/// Primary grade before any user-selected cube or RGBA8 quantization.
+pub fn primary(src: &[u8], lut: &[u8], profile: u32) -> [f32; 3] {
+    let input = [src[0], src[1], src[2]].map(|c| f32::from(c) / 255.0);
+    let color = if profile == 0 {
+        input
+    } else if profile == 3 {
+        sample(input, lut, N)
     } else {
         const P: f32 = 0.335;
         let contrast = input.map(|v| {
@@ -133,7 +132,10 @@ fn grade(src: &[u8], lut: &[u8], profile: u32) -> [u8; 3] {
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         contrast.map(|v| y + 1.22 * (v - y))
     };
-    color.map(|v| (v * 255.0).round_ties_even() as u8)
+    color.map(|v| v.clamp(0., 1.))
+}
+fn grade(src: &[u8], lut: &[u8], profile: u32) -> [u8; 3] {
+    primary(src, lut, profile).map(|v| (v * 255.0).round_ties_even() as u8)
 }
 
 fn luma([r, g, b]: [u8; 3]) -> i32 {
@@ -205,7 +207,7 @@ mod tests {
             self,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        let shader = &crate::shader_source(None);
+        let shader = &crate::shader_source(None, false);
         let module = naga::front::wgsl::parse_str(shader).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(shader));
         });

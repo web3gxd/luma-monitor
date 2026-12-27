@@ -255,6 +255,95 @@ impl<'a> Scene<'a> {
         Ok(bytes)
     }
 
+    fn check_cube(&self, rgb: &[u8], table: &[u8]) -> Result<()> {
+        use luma_render::cube::Cube;
+        let cube = Cube::parse(
+            r#"TITLE "LUMA test - second look"
+DOMAIN_MIN 0.125 0 -0.25
+DOMAIN_MAX 1 1 1.25
+LUT_3D_SIZE 2
+-0.125 0 0
+0 0.125 1
+0 0.875 0.125
+0.125 1.25 1
+0.875 0 -0.125
+1 0 0.875
+1.125 1 0
+1 1 1
+"#,
+        )?;
+        let lab = self.lab;
+        let monitor = Monitor::with_cube(
+            &lab.device,
+            &lab.queue,
+            &self.input.create_view(&Default::default()),
+            rgb,
+            &cube,
+        );
+        for (profile, amount) in [(0, 100), (1, 35), (2, 100), (3, 55), (3, 0)] {
+            let settings = Settings {
+                profile,
+                ..Default::default()
+            };
+            monitor.set_amount(&lab.queue, amount)?;
+            let view = self.capture_slot(&monitor, 0, &settings)?;
+            if amount == 0 && view != self.capture(&settings)? {
+                return Err("bypassed cube changed Resolve output".into());
+            }
+            let mut max = 0;
+            let mut delta = 0u64;
+            for (p, s) in view
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(self.source.as_chunks::<4>().0)
+            {
+                let base = reference::primary(s, table, profile);
+                let expected = cube.apply(base, amount);
+                for i in 0..3 {
+                    let distance = p[i].abs_diff((expected[i] * 255.).round_ties_even() as u8);
+                    max = max.max(distance);
+                    delta += u64::from(distance);
+                }
+            }
+            let mae = delta as f64 / (view.len() as f64 * 0.75);
+            println!("user_cube profile={profile} amount={amount} mae={mae:.4} max={max}");
+            if max > 3 || mae > 0.65 {
+                return Err("unexpected user cube grade".into());
+            }
+            self.check_scope_slot(&monitor, 0, &view, false)?;
+            self.check_scope_slot(&monitor, 0, &view, true)?;
+            if profile == 3 && amount != 0 {
+                // Assist on the graded input must give the same result as
+                // displaying its RGBA8 output with no grade and that assist.
+                let assist = Settings {
+                    sensitivity: 61,
+                    white: 98,
+                    black: 2,
+                    false_color: 1,
+                    ..settings
+                };
+                let shown = self.capture_slot(&monitor, 0, &assist)?;
+                lab.queue.write_texture(
+                    self.input.as_image_copy(),
+                    &view,
+                    self.layout,
+                    self.input.size(),
+                );
+                let expected = self.capture(&Settings {
+                    profile: 0,
+                    ..assist
+                })?;
+                self.upload();
+                if shown != expected {
+                    return Err("assists do not follow the combined grade".into());
+                }
+                println!("PASS cube, clipping, peaking and false color after Resolve");
+            }
+        }
+        Ok(())
+    }
+
     fn check_scope(&self, picture: &[u8], wave: bool) -> Result<()> {
         self.check_scope_slot(&self.monitor, 0, picture, wave)
     }
@@ -446,6 +535,7 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
         dir.join("graded.rgba"),
         chart.check("resolve", &grade, &lut)?,
     )?;
+    chart.check_cube(&rgb, &lut)?;
     drop(chart);
     let scene = Scene::new(lab, 1024, 576, fs::read(dir.join("frame.rgba"))?, &rgb);
     for s in [&source, &grade] {

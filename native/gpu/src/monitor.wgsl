@@ -21,7 +21,7 @@ fn vs_main(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f {
     return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn grade(p: vec2u) -> vec3f {
+fn primary(p: vec2u) -> vec3f {
     let rgb = sample_rgb(p);
     if s.profile == 0u {
         return rgb;
