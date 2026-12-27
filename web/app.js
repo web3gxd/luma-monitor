@@ -579,6 +579,10 @@ function handleBack() {
     else if(pendingTake||recorder)stopLocal();
     else if(saving)notify('Сохраняю файл…');
     else if(frozen)$('freeze').click();
+    else if(!warnedTake&&$('takes').querySelector('[data-pending]')){
+        warnedTake=true;
+        notify('Дубли только в памяти. Повтори сохранение в «Медиа». Ещё раз назад — свернуть');
+    }
     else return false;
     return true;
 }
@@ -1237,7 +1241,8 @@ action('uvc',async()=>{
 
 
 let wantMic=false, saving=false, startedAt=0, takeTimer;
-const takeLimit=256*1024*1024;
+const takeLimit=256*1024*1024, maxTakes=6;
+let warnedTake=false;
 async function encodeChunk(part) {
     if(typeof Uint8Array.prototype.toBase64==='function')
         return new Uint8Array(await part.arrayBuffer()).toBase64();
@@ -1288,15 +1293,19 @@ action('mic',()=>{
     wantMic=!wantMic;pressed('mic',wantMic);icon($('mic'),wantMic?'mic':'mute');
     notify(wantMic?'При старте записи включится микрофон':'Запись без звука');
 });
-function trimTakes() {
-    const rows=[...$('takes').children];
-    let count=0,bytes=0;
-    for(const row of rows)if(row.dataset.pending){
-        count++;bytes+=Number(row.dataset.bytes);
+function takeBudget(){
+    let count=maxTakes,bytes=takeLimit;
+    for(const row of $('takes').querySelectorAll('[data-pending]')){
+        count--;bytes-=Number(row.dataset.bytes);
     }
-    for(const row of rows)if(!row.dataset.pending){
-        count++;bytes+=Number(row.dataset.bytes);
-        if(count>6||count>1&&bytes>takeLimit)row.remove();
+    return {count,bytes};
+}
+function trimTakes(reserved=0) {
+    let {count,bytes}=takeBudget();
+    bytes-=reserved;
+    for(const row of [...$('takes').children])if(!row.dataset.pending){
+        bytes-=Number(row.dataset.bytes);
+        if(--count<0||bytes<0&&(reserved||count<maxTakes-1))row.remove();
     }
 }
 async function addTake(blob,name) {
@@ -1315,7 +1324,7 @@ async function addTake(blob,name) {
             download.title='Сохранить копию';
         }catch(e){
             if(row.dataset.pending) {
-                row.dataset.pending='failed';
+                row.dataset.pending='failed';warnedTake=false;
                 download.title='Повторить сохранение';
             }
             notify(e.message+' · Копия в «Медиа»');
@@ -1330,6 +1339,9 @@ async function addTake(blob,name) {
 action('local',async()=>{
     if(recorder){stopLocal();return;}
     if(pendingTake||sleeping)return;
+    const available=takeBudget();
+    if(available.count<=0||available.bytes<2*1024*1024)
+        throw Error('Память дублей заполнена. Повтори сохранение в «Медиа»');
     if(!window.MediaRecorder||!original.captureStream)throw Error('Обнови браузер или Android System WebView');
     if(frozen||waitingSince||original.width===1||!$('warning').hidden)throw Error('Нужен активный видеосигнал');
     const mime=['video/webm;codecs=vp8'+(wantMic?',opus':''),'video/webm','video/mp4'].find(m=>MediaRecorder.isTypeSupported(m));
@@ -1350,8 +1362,10 @@ action('local',async()=>{
         rec.ondataavailable=e=>{
             if(!e.data.size)return;
             parts.push(e.data);total+=e.data.size;
-            if(total>=takeLimit&&rec.state==='recording') {
-                notify('Достигнут лимит дубля 256 МБ. Сохраняю файл');stopLocal();
+            trimTakes(total);
+            // Keep the final recorder chunk intact, even if it runs past our soft cap.
+            if(total>=available.bytes&&rec.state==='recording') {
+                notify('Достигнут лимит памяти дублей. Сохраняю файл');stopLocal();
             }
         };
         rec.onerror=()=>{
@@ -1398,7 +1412,7 @@ function visibility(){
         if(resumeFile)video.pause();
     }else{
         if(resumeFile)video.play().catch(()=>{});
-        resumeFile=false;
+        resumeFile=warnedTake=false;
         resumeLive();
         if(online){clearTimeout(pollTimer);poll(version);}
     }

@@ -72,8 +72,29 @@ PROBE = r"""async () => {
     const realSave=save;
     save=async()=>{};
     for(let i=0;i<3;i++)await addTake({size:132*1024*1024},'fake-'+i+'.webm');
+    await addTake({size:256*1024*1024+777},'last-chunk.webm');
     save=realSave;
     report.trimmed=$('takes').childElementCount===1||$('takes').childElementCount;
+    failure='finish';
+    for(let i=0;i<6;i++)await record();
+    const pending=()=>$('takes').querySelectorAll('[data-pending]').length;
+    await $('local').onclick();
+    report.blockCount=!recorder&&pending()===6;
+    if(recorder)await record();
+    report.warnOnce=handleBack()&&!handleBack();
+    failure='';
+    for(const row of [...$('takes').children])await row.lastElementChild.onclick();
+    report.retryAll=!guarded()&&pending()===0;
+    save=async()=>{throw Error('Storage full');};
+    await addTake({size:256*1024*1024},'full.webm');
+    await $('local').onclick();
+    report.blockSize=!recorder&&pending()===1;
+    if(recorder)await record();
+    save=async()=>{};
+    for(const row of [...$('takes').children])await row.lastElementChild.onclick();
+    save=realSave;
+    await record();
+    report.reuse=!guarded()&&pending()===0&&track.readyState==='ended';
     return report;
 }"""
 
