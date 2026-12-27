@@ -16,8 +16,8 @@
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
 ./tests/check.ps1 -JavaOnly
-java -ea "-Djava.library.path=$PWD/build/native" -Dluma.requireNative=true -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
-java -ea -Dluma.disableNative=true -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
+java -ea "-Djava.library.path=$PWD/build/native" "-Dluma.requireNative=true" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
+java -ea "-Dluma.disableNative=true" -Xms24m -Xmx112m -cp build/tests dev.luma.monitor.PhotoTransferBenchmark 64
 ```
 
 Запускай проверки с действительными параметрами JVM в кавычках, если оболочка интерпретирует точки в именах. Для сравнения памяти нужен новый процесс на каждый прогон. `PhotoTransferBenchmark` проверяет каждый байт на приёме. Его результат включает тестовую отправку с той же машины. Переключение на Java не меняет USB-драйвер.
@@ -47,6 +47,9 @@ python -B tests/native_frames.py build/gpu-qa
 ```powershell
 python -B tests/device_core.py --serial <устройство> --apk "release/LUMA Monitor.apk"
 python -B tests/device_core.py --serial <устройство> --gpu --iterations 72
+python -B tests/device_core.py --serial <устройство> --gpu --iterations 600 --power wave
 ```
+
+Для `--power` нужен Perfetto из `tests/pixel-requirements.txt`. Сценарий воспроизводит один JPEG со скоростью 30 кадров/с. Профиль `clean` включает проявку Resolve, `peak` добавляет пикинг, `wave` также обновляет гистограмму и waveform раз в шесть кадров. В `copy` те же настройки, что у `wave`, плюс дополнительная копия RGBA. От 300 до 1 020 кадров с шагом 30. Измеряется только основной участок прогона. Энергия по линиям питания относится ко всему телефону. Тест останавливается, если при проверке до или после прогона датчик батареи показывает 39 °C или выше.
 
 Это тесты без установки и без управления экраном. Для проверки частоты показа и потребления на экране есть отдельная [проверка с тестовым APK](../README.md#отдельная-проверка-на-pixel) с параметром `--native`. Числа и границы измерений собраны в [PERFORMANCE.md](../PERFORMANCE.md).
