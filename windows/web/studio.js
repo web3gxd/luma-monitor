@@ -76,7 +76,7 @@ icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'),mask=$('pMask');
 let img=$('pImage'),opening=null,maskLimit=null,scopeMode=null;
-let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0;
+let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0,unreadStars=false;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
 const edits=new Map(),thumbnails=new Map();
@@ -347,6 +347,7 @@ action('pNext',()=>move(1));action('pPrev',()=>move(-1));
 action('pLive',live);
 $('pFilter').onchange=()=>{
     renderRoll();$('pFilter').blur();
+    if(unreadStars&&$('pFilter').value==='best')schedule(0);
     const list=filtered();
     if(review&&list.length&&!list.includes(current()))openShot(list[0]);
 };
@@ -433,14 +434,24 @@ async function sync(choose=false){
     const session=run;
     let delay=online?400:800;
     try{
-        fetching=command(choose?'choose':((online&&status?.dest===17?'pull:':'list:')+rev));
+        const index=!choose&&unreadStars&&$('pFilter').value==='best';
+        const request=online&&status?.dest===17?'pull:':'list:';
+        fetching=command(choose?'choose':request+(index?'stars:':'')+rev);
         const data=await fetching;
         if(!studio||session!==run)return;
         if(!choose&&!folderReady&&folder){
             folderReady=true;
             showError('');controls();
         }
-        if(!data.items)return;
+        if(data.indexing){
+            if($('pFilter').value==='best'){$('pIndex').textContent='…';delay=30;}
+            return;
+        }
+        if(!data.items){
+            if(index){unreadStars=false;renderRoll();}
+            return;
+        }
+        unreadStars=!!data.unreadStars;
         folderReady=!!data.folder;
         const changed=folder!==data.folder;
         if(choose)$('pFilter').value='all';
@@ -485,6 +496,11 @@ async function sync(choose=false){
         controls();
         if(choose&&items.length&&!online&&(changed||!current()))openShot(items[0]);
         else if(upgraded)openShot(upgraded,opening?.automatic||!!holdTimer);
+        else if(index&&review&&!opening&&$('pFilter').value==='best'){
+            const best=filtered();
+            if(best.length&&!best.includes(current()))openShot(best[0]);
+            else renderRoll();
+        }
         else if(choose&&current())renderRoll();
         else if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
         else renderRoll();
@@ -524,7 +540,7 @@ async function closeStudio(){
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
     for(const id of thumbnails.keys())releaseThumbnail(id);
-    edits.clear();items=[];selected=null;rev=0;folder='';folderReady=false;renderRoll();
+    edits.clear();items=[];selected=null;rev=0;folder='';folderReady=unreadStars=false;renderRoll();
     $('pFolderName').textContent='Папка или файлы';
     if(!videoFull&&document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});

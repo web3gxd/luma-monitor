@@ -87,7 +87,13 @@ public final class RawPreviewTest {
                 String before=Files.readString(side);
                 assert before.contains("xmp:Rating=\"5\"");
                 byte[] external=jpeg(360,180);
-                Files.write(root.resolve("A.JPG"),external);
+                Path arriving=Files.write(root.resolve("A.JPG"),Arrays.copyOf(external,4));
+                f.open(root);
+                String partial=f.command("list:0",null);
+                assert partial.contains("\"id\":1,\"name\":\"A.ARW\",\"embedded\":true") : partial;
+                assert Arrays.equals(full,read(server,"image:1",200,"5,1"));
+                blocked(f,"rate:1:0:0:5:1");
+                Files.write(arriving,external);
                 blocked(f,"rate:1:0:0:5:1");
                 assert Files.readString(side).equals(before);
                 f.open(root);
@@ -135,10 +141,37 @@ public final class RawPreviewTest {
         }
     }
 
+    private static void firstFilter(Path root) throws Exception {
+        byte[] jpg=jpeg(36,24);
+        byte[] source=raw(jpg,1);
+        for (int i=0;i<140;i++) {
+            Path file=Files.write(root.resolve(String.format("%03d.ARW",i)),source);
+            Files.setLastModifiedTime(file,java.nio.file.attribute.FileTime.fromMillis(1_700_000_000_000L+1000L*i));
+        }
+        try (PhotoFolder f=new PhotoFolder()) {
+            f.open(root);
+            String first=f.command("list:0",null);
+            assert !first.contains("\"rating\":3") : "RAWs must not be eagerly read";
+            int pages=0;
+            String ready;
+            do {
+                ready=f.command("list:stars:0",null);
+                assert ++pages<=150 : "Unbounded metadata pass";
+            } while (ready.contains("\"indexing\":true"));
+            assert pages>1 : "No yielding on a large RAW-only folder";
+            assert ready.split("\"rating\":3,").length==141 : "Missing stars before opening ARWs";
+            Files.write(root.resolve("000.JPG"),jpg);
+            f.open(root);
+            String next=f.command("list:0",null);
+            assert next.indexOf("000.JPG")>=0 && next.indexOf("000.JPG")<next.indexOf("001.ARW") : "Late JPEG reordered the filmstrip";
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("LUMA-preview-");
         try {
             preview(root);
+            if (NativeCore.available()) firstFilter(Files.createDirectory(root.resolve("filtered")));
             if (NativeCore.available()) tether(Files.createDirectory(root.resolve("capture")));
             System.out.println("PASS ARW previews, native="+NativeCore.available());
         } finally {

@@ -65,7 +65,7 @@ public final class Desktop {
                 lastSeen = System.nanoTime();
                 if (path.equals("/photos")) {
                     String query = exchange.getRequestURI().getRawQuery();
-                    if (query == null || !query.matches("choose|end|(?:pull|list|image|thumb):[0-9]{1,18}|rate:[0-9]{1,18}(?::[0-5]:-?[01]){2}")) {
+                    if (query == null || !query.matches("choose|end|(?:(?:pull|list)(?::stars)?|image|thumb):[0-9]{1,18}|rate:[0-9]{1,18}(?::[0-5]:-?[01]){2}")) {
                         exchange.sendResponseHeaders(400,-1);
                         return;
                     }

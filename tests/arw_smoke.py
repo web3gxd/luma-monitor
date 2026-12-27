@@ -1,18 +1,17 @@
 """Embedded ARW in the packaged native Windows app. Only temporary synthetic shots."""
 
 import argparse
-from io import BytesIO
 import os
-from pathlib import Path
-from struct import pack
 import tempfile
 import xml.etree.ElementTree as ET
-
-from PIL import Image, ImageOps
-from playwright.sync_api import expect, sync_playwright
+from io import BytesIO
+from pathlib import Path
+from struct import pack
 
 import desktop_smoke
 import mock_sony
+from PIL import Image, ImageOps
+from playwright.sync_api import expect, sync_playwright
 
 
 def jpeg(w, h, orientation=None):
@@ -26,7 +25,25 @@ def jpeg(w, h, orientation=None):
     return data.getvalue()
 
 
-def arw(encoded, direction):
+def arw(encoded, direction, stars=None):
+    if stars is not None:
+        xmp = (
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            f'<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{stars}"/></rdf:RDF>'
+        ).encode()
+        return b"".join(
+            [
+                b"II*\x00",
+                pack("<IH", 8, 4),
+                pack("<HHII", 274, 3, 1, direction),
+                pack("<HHII", 513, 4, 1, 62 + len(xmp)),
+                pack("<HHII", 514, 4, 1, len(encoded)),
+                pack("<HHII", 700, 1, len(xmp), 62),
+                pack("<I", 0),
+                xmp,
+                encoded,
+            ]
+        )
     return b"".join(
         [
             b"II*\x00",
@@ -66,6 +83,19 @@ def check(page, launch, root, source):
     expect(page.locator("#pApply")).to_be_enabled()
     # The watch event can arrive between keyboard edits and Ctrl+S.
     full = jpeg(1080, 720)
+
+    def next_list():
+        with page.expect_response(lambda r: "/photos?list:" in r.url, timeout=8000):
+            pass
+
+    # Another tethering tool may publish the name and then copy a very large JPEG.
+    (root / "A.JPG").write_bytes(full[:4])
+    next_list()
+    next_list()
+    expect(caption).to_contain_text("Превью ARW")
+    assert frame() == first
+    expect(page.locator("#pPick")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#pStars .on")).to_have_count(4)
     (root / "A.JPG").write_bytes(full)
     expect(caption).to_contain_text("ARW + JPEG", timeout=12000)
     expect(caption).to_contain_text("1080 × 720")
@@ -94,10 +124,25 @@ def check(page, launch, root, source):
     tags = ET.parse(root / "B.xmp").getroot()[0][0].attrib
     assert tags["{http://ns.adobe.com/xmp/1.0/DynamicMedia/}pick"] == "-1"
     assert (root / "B.ARW").read_bytes() == arw(other, 3)
+    # Camera-only marks on a hidden RAW must participate in the first filter pass.
+    small = jpeg(360, 240)
+    for i in range(144):
+        (root / f"C{i:03}.ARW").write_bytes(arw(small, 1, 5 if i == 72 else 0))
+    expect(page.locator("#pIndex")).to_contain_text("/ 146", timeout=15000)
+    expect(page.locator('.roll button[title="C072.ARW"]')).to_have_count(0)
+    page.select_option("#pFilter", "best")
+    expect(page.locator("#pIndex")).to_contain_text("/ 2", timeout=20000)
+    five = page.locator('.roll button[title="C072.ARW"]')
+    expect(five).to_have_count(1)
+    five.click()
+    expect(caption).to_contain_text("C072.ARW")
+    expect(page.locator("#pStars .on")).to_have_count(5)
+    assert not list(root.glob("C*.xmp"))
+    page.select_option("#pFilter", "all")
     page.click("#pBack")
     expect(page.locator("#studio")).to_be_hidden()
     assert not errors, errors
-    print("PASS ARW portraits, JPEG handover, XMP, one entry per shot and original bytes")
+    print("PASS ARW portraits, partial JPEG, XMP, hidden camera stars, one entry per shot and original bytes")
 
 
 if __name__ == "__main__":

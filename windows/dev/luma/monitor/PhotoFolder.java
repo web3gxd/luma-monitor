@@ -32,7 +32,8 @@ final class PhotoFolder implements AutoCloseable {
         boolean unchanged() throws IOException { return equals(read(path)); }
         String name() { return path.getFileName().toString(); }
     }
-    private record Shot(long id, Asset image, Asset raw) {
+    private record Shot(long id, Asset image, Asset raw, FileTime order) {
+        Shot(long id, Asset image, Asset raw) { this(id,image,raw,image.modified); }
         boolean embedded() { return image==raw; }
     }
     private final Map<Long,Shot> shots = new HashMap<>();
@@ -51,6 +52,7 @@ final class PhotoFolder implements AutoCloseable {
     private Catalog catalog=new Catalog();
     private Map<String,String> selection=Map.of();
     private final Map<Asset,Rating> baseMarks=new HashMap<>();
+    private final Set<Long> unreadStars=new LinkedHashSet<>();
     private Monitor.PhotoFile waiting;
     private long dirty;
 
@@ -162,6 +164,7 @@ final class PhotoFolder implements AutoCloseable {
             selection=chosen;
             catalog=Catalog.load(root);
             baseMarks.clear();
+            unreadStars.clear();
             embedded.values().removeIf(v->v.id==0);
             apply(index, same);
         } finally {
@@ -225,6 +228,18 @@ final class PhotoFolder implements AutoCloseable {
         return old.id;
     }
 
+    // External tethering tools often create the final name before writing the pixels.
+    // Probe only a new companion to an already visible ARW. Do not open every JPEG on scan.
+    private static boolean completeJpeg(Asset image) {
+        if (image.size<8) return false;
+        try (var file=Files.newByteChannel(image.path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS)) {
+            var pair=java.nio.ByteBuffer.allocate(2);
+            if (file.read(pair)!=2 || pair.getShort(0)!=(short)0xffd8) return false;
+            file.position(image.size-2);
+            return file.read(pair.clear())==2 && pair.getShort(0)==(short)0xffd9 && image.unchanged();
+        } catch (IOException ignored) { return false; }
+    }
+
     private void apply(Index index, boolean refreshRatings) {
         Map<String,Shot> previous = new HashMap<>();
         for (Shot shot : shots.values()) previous.put(stem(shot.image.name()),shot);
@@ -235,9 +250,13 @@ final class PhotoFolder implements AutoCloseable {
             // Full Unicode uppercasing can collapse distinct Windows names (Straße and STRASSE).
             if (raw!=null && !raw.path.equals(sibling(jpg,".ARW"))) raw=null;
             Shot old = previous.get(key);
+            if (old!=null && old.embedded() && old.raw.equals(raw) && !completeJpeg(jpg)) {
+                next.put(old.id,old);
+                continue;
+            }
             boolean same = old != null && old.image.equals(jpg) && (old.raw == null || old.raw.equals(raw));
             long id = same ? old.id : jpegId(raw);
-            next.put(id,new Shot(id,jpg,raw));
+            next.put(id,new Shot(id,jpg,raw,old!=null && id==old.id ? old.order : jpg.modified));
         }
         int singles = index.raws.size();
         for (Shot shot : next.values()) if (shot.raw != null) singles--;
@@ -253,6 +272,7 @@ final class PhotoFolder implements AutoCloseable {
         }
         if (refreshRatings || !shots.equals(next) || rawOnly!=singles) {
             ratings.keySet().retainAll(next.keySet());
+            unreadStars.retainAll(next.keySet());
             var current=new HashSet<>(index.raws.values());
             baseMarks.keySet().retainAll(current);
             embedded.keySet().retainAll(current);
@@ -328,12 +348,17 @@ final class PhotoFolder implements AutoCloseable {
 
     private Rating base(Shot s) {
         if (s.raw==null) return UNRATED;
-        if (s.embedded() && embedded.get(s.raw).preview==null)
-            return catalog.marks.getOrDefault(stem(s.raw.name()),UNRATED);
-        return baseMarks.computeIfAbsent(s.raw,raw->{
-            Rating mark=catalog.marks.get(stem(raw.name()));
-            return mark!=null ? mark : new Rating(PhotoMetadata.stars(raw.path),0);
-        });
+        Rating known=baseMarks.get(s.raw);
+        if (known!=null) return known;
+        Rating mark=catalog.marks.get(stem(s.raw.name()));
+        if (mark==null && s.embedded() && embedded.get(s.raw).preview==null) {
+            unreadStars.add(s.id);
+            return UNRATED;
+        }
+        unreadStars.remove(s.id);
+        if (mark==null) mark=new Rating(PhotoMetadata.stars(s.raw.path),0);
+        baseMarks.put(s.raw,mark);
+        return mark;
     }
 
     private record Sidecar(Rating rating, PhotoMetadata metadata) {}
@@ -360,9 +385,28 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     private Rating readRating(Shot s) {
+        unreadStars.remove(s.id);
         try {
             return readSidecar(s,Asset.read(sidecar(s))).rating;
         } catch (IOException ignored) { return FOREIGN; }
+    }
+
+    // Only the four-star filter needs marks for RAWs outside the visible strip.
+    // Yield to camera pulls and folder changes between batches.
+    private void indexStars() throws IOException {
+        long until=System.nanoTime()+25_000_000L;
+        for (int i=0;i<64 && !unreadStars.isEmpty();i++) {
+            long id=unreadStars.iterator().next();
+            Shot shot=shots.get(id);
+            if (!shot.raw.unchanged()) {
+                dirty=System.nanoTime()-200_000_000L;
+                throw new IOException("Снимок изменился. Обновляю список");
+            }
+            baseMarks.put(shot.raw,new Rating(PhotoMetadata.stars(shot.raw.path),0));
+            Rating mark=readRating(shot);
+            if (!mark.equals(ratings.put(id,mark))) revision++;
+            if (System.nanoTime()>=until) break;
+        }
     }
 
     private String rate(String cmd) throws IOException {
@@ -483,8 +527,9 @@ final class PhotoFolder implements AutoCloseable {
         // Direct captures only change one pair, even in a folder with thousands of frames.
         if (jpeg) {
             long id=jpegId(second ? first : null);
-            Shot shot=new Shot(id,saved,second ? first : null);
-            Shot old=shots.put(id,shot);
+            Shot old=shots.get(id);
+            Shot shot=new Shot(id,saved,second ? first : null,old!=null ? old.order : saved.modified);
+            shots.put(id,shot);
             ratings.put(id,readRating(shot));
             if (second && old==null && rawOnly>0) rawOnly--;
         } else {
@@ -579,14 +624,19 @@ final class PhotoFolder implements AutoCloseable {
             }
         }
         updates();
+        if (cmd.contains(":stars:") && !unreadStars.isEmpty()) {
+            indexStars();
+            if (!unreadStars.isEmpty() && latest.isEmpty()) return "{\"indexing\":true}";
+        }
         if (cmd.endsWith(":"+revision) && latest.isEmpty()) return "{}";
         StringBuilder json = new StringBuilder(160 + Math.min(shots.size(),65536)*64);
         json.append("{\"folder\":").append(quote(root.toString()))
             .append(",\"revision\":").append(revision).append(",\"saved\":").append(quote(latest))
             .append(",\"catalogWarning\":").append(quote(catalog.warning))
             .append(",\"subset\":").append(!selection.isEmpty())
+            .append(",\"unreadStars\":").append(!unreadStars.isEmpty())
             .append(",\"rawOnly\":").append(rawOnly).append(",\"items\":[");
-        for (Shot shot : shots.values().stream().sorted(Comparator.comparing((Shot s)->s.image.modified)
+        for (Shot shot : shots.values().stream().sorted(Comparator.comparing(Shot::order)
                 .thenComparing(s->s.image.name())).toList()) {
             if (json.charAt(json.length()-1)!='[') json.append(',');
             Rating mark = ratings.get(shot.id);
@@ -612,6 +662,7 @@ final class PhotoFolder implements AutoCloseable {
                 embedded.put(shot.raw,new Embedded(0,null));
                 shots.remove(shot.id);
                 ratings.remove(shot.id);
+                unreadStars.remove(shot.id);
                 rawOnly++;
                 revision++;
             } else {
@@ -695,6 +746,7 @@ final class PhotoFolder implements AutoCloseable {
         ratings.clear();
         selection=Map.of();
         baseMarks.clear();
+        unreadStars.clear();
         catalog=new Catalog();
         cache.clear();
         rawOnly=0;
