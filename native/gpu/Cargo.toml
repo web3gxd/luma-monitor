@@ -1,0 +1,22 @@
+[package]
+name = "luma-render"
+version = "0.6.0-dev"
+edition = "2024"
+publish = false
+
+[dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "1.0.3"
+half = { version = "2.7.1", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
