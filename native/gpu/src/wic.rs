@@ -1,5 +1,5 @@
 //! Decode into the caller's tightly packed RGBA8 staging buffer on this thread.
-use crate::Result;
+use super::Result;
 use std::{marker::PhantomData, ptr};
 use windows::Win32::{
     Foundation::RPC_E_CHANGED_MODE,

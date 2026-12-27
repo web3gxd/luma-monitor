@@ -3,6 +3,8 @@
 use reference::Settings;
 use wgpu::{util::DeviceExt, *};
 
+#[cfg(any(windows, target_os = "android"))]
+pub mod live;
 pub mod output;
 pub mod reference;
 pub mod scopes;

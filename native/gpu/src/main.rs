@@ -11,8 +11,6 @@ use std::{
 };
 use wgpu::*;
 
-#[cfg(target_os = "android")]
-mod android;
 #[cfg(windows)]
 mod hidden;
 #[cfg(any(windows, target_os = "android"))]
@@ -23,8 +21,6 @@ mod reader;
 mod transfer;
 #[cfg(any(windows, target_os = "android"))]
 mod usb_fixture;
-#[cfg(windows)]
-mod wic;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -429,7 +425,7 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
         if mode == "surface" {
             return presentation::check(&scene, &peak);
         }
-        let options = if matches!(mode, "clean" | "sync-clean") {
+        let options = if matches!(mode, "clean" | "sync-clean" | "queued-clean") {
             &grade
         } else {
             &peak

@@ -1,5 +1,5 @@
 //! The standalone probe targets API 30+. The app and its transport remain at API 28.
-use crate::Result;
+use super::Result;
 use std::{ffi::c_void, ptr::null_mut};
 
 #[link(name = "jnigraphics")]

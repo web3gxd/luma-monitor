@@ -96,7 +96,7 @@ def fixture(folder, frames, adb=None, *, stale=False, frozen=False):
     print(f"PASS {Camera.sent} PTP/IP previews, one session, no camera controls")
 
 
-def validate_pacing(report, frames, sync_each, wave=True):
+def validate_pacing(report, frames, sync_each, wave=True, queued=False):
     """Report actual cadence separately from late submissions. Wall time includes waits."""
     import re
 
@@ -105,6 +105,10 @@ def validate_pacing(report, frames, sync_each, wave=True):
         raise RuntimeError("Invalid replay timing summary")
     sample = "all" if sync_each else "second"
     n = frames if sync_each else frames // 2
+    if queued:
+        sample, n = "queued", 0
+        if f"submitted={frames}\n" not in report:
+            raise RuntimeError("Incomplete queued frame submission")
     if f"sample={sample} measurements={n} " not in report:
         raise RuntimeError("Missing or incomplete GPU measurements")
     if sync_each and wave:
@@ -119,7 +123,7 @@ def validate_pacing(report, frames, sync_each, wave=True):
     )
 
 
-def desktop(folder, backend, frames, direct, surface=None, sync_each=False):
+def desktop(folder, backend, frames, direct, surface=None, sync_each=False, queued=False):
     native_frames.prepare(folder)
     exe = ROOT / "native/gpu/target/release/luma-render.exe"
     for stale, frozen in ((False, False), (True, False), (False, True)):
@@ -131,6 +135,8 @@ def desktop(folder, backend, frames, direct, surface=None, sync_each=False):
                 mode = mode.replace("ptp:", surface + ":", 1)
             if sync_each:
                 mode = "sync-" + mode
+            if queued:
+                mode = "queued-" + mode
             result = subprocess.run(
                 [exe, backend, folder, str(count), mode],
                 check=False,
@@ -153,7 +159,7 @@ def desktop(folder, backend, frames, direct, surface=None, sync_each=False):
                 print(result.stdout.strip())
                 result.check_returncode()
                 assert f"ptp_frames={frames} " in result.stdout
-                print(validate_pacing(result.stdout, frames, sync_each))
+                print(validate_pacing(result.stdout, frames, sync_each, queued=queued))
                 if surface:
                     assert f"presented={frames}\n" in result.stdout
                 if direct:
@@ -164,7 +170,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("dx12", "vulkan"))
     parser.add_argument("--iterations", type=int, default=120)
-    parser.add_argument("--sync-each", action="store_true", help="Wait for completion on every frame")
+    cadence = parser.add_mutually_exclusive_group()
+    cadence.add_argument("--queued", action="store_true", help="Recycle two uploads without a blocking GPU wait")
+    cadence.add_argument("--sync-each", action="store_true", help="Wait for completion on every frame")
     target = parser.add_mutually_exclusive_group()
     target.add_argument(
         "--surface", choices=("present", "fit"),
@@ -175,7 +183,9 @@ if __name__ == "__main__":
         help="Decode into GPU-visible buffers on an integrated GPU",
     )
     args = parser.parse_args()
+    if args.queued and args.direct:
+        parser.error("--queued uses staging textures and cannot be combined with --direct")
     if not __debug__ or not 4 <= args.iterations <= 1024 or args.iterations % 2:
         parser.error("Use assertions and an even number of frames in [4, 1024]")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
-        desktop(Path(directory), args.backend, args.iterations, args.direct, args.surface, args.sync_each)
+        desktop(Path(directory), args.backend, args.iterations, args.direct, args.surface, args.sync_each, args.queued)

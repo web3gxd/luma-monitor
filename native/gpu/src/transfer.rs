@@ -2,12 +2,9 @@
 //! The benchmark waits after each pair, or on every frame for latency sampling.
 //! The monitor shader has no synchronous readback.
 use super::{Monitor, Result, Scene};
-#[cfg(target_os = "android")]
-use crate::android::Decoder;
 use crate::reference::Settings;
-#[cfg(windows)]
-use crate::wic::Decoder;
 use luma_core::ptpip::Session;
+use luma_render::live::{Decoder, Upload};
 use std::{sync::mpsc::sync_channel, time::Instant};
 use wgpu::*;
 
@@ -159,7 +156,33 @@ pub fn test(
         .contains(Features::MAPPABLE_PRIMARY_BUFFERS);
     let sync_each = replay.is_some_and(|s| s.starts_with("sync-"));
     let replay = replay.map(|s| s.strip_prefix("sync-").unwrap_or(s));
-    let staging = (replay != Some("copy")).then(|| {
+    let queued = replay.is_some_and(|s| s.starts_with("queued-"));
+    let replay = replay.map(|s| s.strip_prefix("queued-").unwrap_or(s));
+    if queued && (sync_each || matches!(replay, Some("copy" | "direct"))) {
+        return Err("select one upload method and one timing policy".into());
+    }
+    let mut live = if queued {
+        let mut upload = Upload::new(&lab.device, &scene.input)?;
+        // Cancel before decode, after decode and on decoder failure. None of
+        // these should display an old frame or permanently occupy a slot.
+        if upload.try_begin(&lab.device)?.is_none() {
+            return Err("no initial upload buffer".into());
+        }
+        let next = upload
+            .try_begin(&lab.device)?
+            .ok_or("cancelled slot not available")?;
+        if next.decode(&mut decoder, &mut [255, 216]).is_ok() {
+            return Err("queued decoder accepted a truncated JPEG".into());
+        }
+        let _ = upload
+            .try_begin(&lab.device)?
+            .ok_or("failed decode kept a slot")?
+            .decode(&mut decoder, jpeg)?;
+        Some(upload)
+    } else {
+        None
+    };
+    let staging = (!queued && replay != Some("copy")).then(|| {
         [0, 1].map(|_| {
             lab.device.create_buffer(&BufferDescriptor {
                 label: Some("JPEG staging"),
@@ -253,6 +276,17 @@ pub fn test(
                 }
                 start = Instant::now();
             }
+            let destination = if let Some(upload) = &mut live {
+                // In the application a busy renderer skips this tick before
+                // reading the camera. The test requires every frame.
+                Some(
+                    upload
+                        .try_begin(&lab.device)?
+                        .ok_or("both JPEG buffers still in flight")?,
+                )
+            } else {
+                None
+            };
             let acquire_start = Instant::now();
             let screen = output
                 .as_mut()
@@ -275,14 +309,18 @@ pub fn test(
             }
             let index = (i % 2) as usize;
             let slot = staging.as_ref().filter(|_| direct).map(|pair| &pair[index]);
-            if let Some(slot) = slot {
+            let staged = if let Some(destination) = destination {
+                Some(destination.decode(&mut decoder, frame)?)
+            } else if let Some(slot) = slot {
                 let mut mapped = slot.get_mapped_range_mut(..)?;
                 decoder.decode(frame, w, h, mapped.slice(..))?;
                 drop(mapped);
                 slot.unmap();
+                None
             } else {
                 decoder.decode(frame, w, h, WriteOnly::from_mut(&mut rgba))?;
-            }
+                None
+            };
             let decoded = Instant::now();
             let mut encoder = lab.device.create_command_encoder(&Default::default());
             if let Some(slot) = slot.filter(|_| !mapped) {
@@ -302,16 +340,23 @@ pub fn test(
                     scene.input.size(),
                 );
             }
-            if let Some(screen) = &screen {
-                screen.draw(&mut encoder, monitor, index);
-            } else {
-                monitor.draw_slot(&mut encoder, &scene.view, index, None);
-            }
             let wave = with_wave && i % 6 == 0;
-            if wave {
-                monitor.scopes.encode_slot(&mut encoder, true, index, None);
+            let render = |encoder: &mut CommandEncoder| {
+                if let Some(screen) = &screen {
+                    screen.draw(encoder, monitor, index);
+                } else {
+                    monitor.draw_slot(encoder, &scene.view, index, None);
+                }
+                if wave {
+                    monitor.scopes.encode_slot(encoder, true, index, None);
+                }
+            };
+            if let Some(staged) = staged {
+                staged.submit(&lab.queue, encoder, render)?;
+            } else {
+                render(&mut encoder);
+                lab.queue.submit([encoder.finish()]);
             }
-            lab.queue.submit([encoder.finish()]);
             if let (Some(screen), Some(sink)) = (screen, &sink) {
                 screen.present(&lab.queue);
                 sink.consume(false)?;
@@ -329,7 +374,7 @@ pub fn test(
                 decode.push((decoded - t).as_secs_f64() * 1000.);
                 submit.push(decoded.elapsed().as_secs_f64() * 1000.);
             }
-            if sync_each || i % 2 == 1 {
+            if sync_each || (i % 2 == 1 && (!queued || i < 4)) {
                 lab.wait()?;
                 if recycle.is_some() {
                     rx.try_recv()??;
@@ -355,20 +400,26 @@ pub fn test(
                 }
             }
         }
-        if output.is_some() {
+        if output.is_some() || queued {
             lab.wait()?;
+        }
+        if output.is_some() {
             println!("presented={count}");
         }
         let elapsed = start.elapsed().as_secs_f64();
         if replay.is_some() {
             println!("replay_frames={count} late={missed} elapsed_s={elapsed:.4}");
-            let sample = if sync_each { "all" } else { "second" };
-            let total = median(&mut completed);
-            println!(
-                "sample={sample} measurements={} gpu_done_ms={total:.4} gpu_done_p95_ms={:.4}",
-                completed.len(),
-                completed[completed.len() * 95 / 100]
-            );
+            if queued {
+                println!("sample=queued measurements=0 submitted={count}");
+            } else {
+                let sample = if sync_each { "all" } else { "second" };
+                let total = median(&mut completed);
+                println!(
+                    "sample={sample} measurements={} gpu_done_ms={total:.4} gpu_done_p95_ms={:.4}",
+                    completed.len(),
+                    completed[completed.len() * 95 / 100]
+                );
+            }
             if !acquired.is_empty() {
                 println!(
                     "acquire_ms={:.4} acquire_p95_ms={:.4}",

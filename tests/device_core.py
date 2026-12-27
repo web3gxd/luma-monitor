@@ -91,7 +91,7 @@ def build(work, source, apk, packaged=False):
     return [jar, library]
 
 
-def power_test(adb, client, work, folder, mode, frames, sync_each):
+def power_test(adb, client, work, folder, mode, frames, sync_each, queued):
     """Measure only a paced offscreen replay, outside setup, calibration and cleanup."""
     import json
     import re
@@ -138,7 +138,7 @@ def power_test(adb, client, work, folder, mode, frames, sync_each):
         "vulkan",
         folder,
         str(frames),
-        ("sync-" if sync_each else "") + mode,
+        ("sync-" if sync_each else "queued-" if queued else "") + mode,
     ]
     try:
         adb("push", str(work / "power.cfg"), config)
@@ -183,7 +183,7 @@ def power_test(adb, client, work, folder, mode, frames, sync_each):
             or t1 - t0 < sample_ms / 1000 - 0.5
         ):
             raise RuntimeError("Incomplete replay")
-        timing = validate_pacing(report, frames, sync_each, mode not in ("clean", "peak"))
+        timing = validate_pacing(report, frames, sync_each, mode not in ("clean", "peak"), queued)
         adb("pull", trace, str(work / "power.pb"))
         print(
             json.dumps(
@@ -253,7 +253,7 @@ def run(args, work):
 
                 stream = cleanup.enter_context(fixture(work, args.iterations, adb))
                 mode = stream.replace("ptp:", mode.removeprefix("ptp-") + ":", 1)
-            power_test(adb, client, work, directory, mode, args.iterations, args.sync_each)
+            power_test(adb, client, work, directory, mode, args.iterations, args.sync_each, args.queued)
         elif args.surface:
             report = adb("shell", "timeout", "-k", "3", "60", directory + "/luma-render", "vulkan", directory, "0", "surface")
             print(report)
@@ -317,7 +317,9 @@ if __name__ == "__main__":
         "--surface", action="store_true", help="Verify actual RGBA output through a private NDK BufferQueue"
     )
     parser.add_argument("--iterations", type=int, default=48)
-    parser.add_argument("--sync-each", action="store_true", help="Wait for each frame in --power")
+    cadence = parser.add_mutually_exclusive_group()
+    cadence.add_argument("--queued", action="store_true", help="Use two nonblocking live uploads during --power")
+    cadence.add_argument("--sync-each", action="store_true", help="Wait for each frame in --power")
     parser.add_argument(
         "--power",
         choices=("clean", "peak", "wave", "copy", "direct", "present", "fit",
@@ -335,8 +337,10 @@ if __name__ == "__main__":
         parser.error("--packaged requires a local --apk without --gpu or --check")
     if options.surface and (not options.gpu or options.power or options.check):
         parser.error("--surface requires --gpu without --power or --check")
-    if options.sync_each and not options.power:
-        parser.error("--sync-each requires --power")
+    if (options.sync_each or options.queued) and not options.power:
+        parser.error("--sync-each and --queued require --power")
+    if options.queued and options.power in ("copy", "direct", "ptp-direct"):
+        parser.error("--queued uses the staging texture path")
     if options.power and (
         not options.gpu
         or options.check
