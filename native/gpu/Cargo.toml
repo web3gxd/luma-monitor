@@ -32,3 +32,9 @@ debug = 0
 [profile.release]
 opt-level = 2
 strip = "symbols"
+
+[profile.surface-small]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1

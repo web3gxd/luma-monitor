@@ -223,9 +223,7 @@ def run(args, work):
         raise RuntimeError("The test DEX uses Android 14 APIs")
     if args.display:
         native_frames.prepare(work)
-        bridge = ROOT / "native/gpu/target" / ABI / "release/examples/libandroid_surface.so"
-        if not bridge.is_file():
-            raise FileNotFoundError("Run native/build.ps1 -Gpu -SurfaceProbe first")
+        bridge = native_frames.surface_library(args.compact)
         jar = compile_dex(work, ["native/gpu/examples/android/NativeDisplay.java"],
                           ["tests/fixtures/DisplayTest.java"])
         files = [jar, bridge, work / "resolve.rgb", work / "frame.jpg", work / "frame.rgba"]
@@ -341,6 +339,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--display", action="store_true", help="Exercise the separate Vulkan bridge with Android Surface objects"
     )
+    parser.add_argument("--compact", action="store_true", help="Test the smaller Surface bridge with --display")
     parser.add_argument("--iterations", type=int, default=48)
     cadence = parser.add_mutually_exclusive_group()
     cadence.add_argument("--queued", action="store_true", help="Use two nonblocking live uploads during --power")
@@ -358,6 +357,8 @@ if __name__ == "__main__":
         help="Local Resolve export to compare against the device results",
     )
     options = parser.parse_args()
+    if options.compact and not options.display:
+        parser.error("--compact requires --display")
     if options.display and (options.gpu or options.apk or options.check or options.surface or options.power):
         parser.error("--display runs separately from the APK and the standalone native probe")
     if options.packaged and (not options.apk or options.gpu or options.check):

@@ -14,6 +14,22 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def surface_library(compact=False):
+    from packages import check_arm64
+
+    profile = "surface-small" if compact else "release"
+    library = ROOT / "native/gpu/target/aarch64-linux-android" / profile / "examples/libandroid_surface.so"
+    if not library.is_file():
+        flag = " -CompactSurface" if compact else ""
+        raise FileNotFoundError(f"Run native/build.ps1 -Gpu -SurfaceProbe{flag} first")
+    image = library.read_bytes()
+    check_arm64(image)
+    for method in ("start", "stop", "attach", "detach", "resize", "submit", "configure", "waveform", "updates"):
+        assert f"Java_dev_luma_monitor_NativeDisplay_{method}\0".encode() in image, method
+    print(f"Surface {profile} ARM64 {len(image)} bytes sha256={sha256(image).hexdigest()}")
+    return library
+
+
 def prepare(folder):
     folder.mkdir(exist_ok=True, parents=True)
     table = (ROOT / "web/resolve.js").read_text(encoding="utf-8")

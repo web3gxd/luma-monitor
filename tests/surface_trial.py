@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 import native_frames
 
@@ -16,12 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "native/gpu/examples/android"
 QA = ROOT / "tests/surface"
 PACKAGE = "dev.luma.monitor.surfaceqa"
-LIB = ROOT / "native/gpu/target/aarch64-linux-android/release/examples/libandroid_surface.so"
 
 
-def build(work):
-    if not LIB.is_file():
-        raise FileNotFoundError("Run native/build.ps1 -Gpu -SurfaceProbe first")
+def build(work, compact=False):
+    library = native_frames.surface_library(compact)
     project = work / "android"
     main = project / "src/main"
     assets = main / "assets"
@@ -35,7 +34,7 @@ def build(work):
     shutil.copyfile(QA / "AndroidManifest.xml", main / "AndroidManifest.xml")
     shutil.copyfile(EXAMPLE / "NativeDisplay.java", java / "NativeDisplay.java")
     shutil.copyfile(QA / "DisplayTrial.java", java / "DisplayTrial.java")
-    shutil.copyfile(LIB, libs / LIB.name)
+    shutil.copyfile(library, libs / library.name)
     native_frames.prepare(work)
     for file in ("frame.jpg", "resolve.rgb"):
         shutil.copyfile(work / file, assets / file)
@@ -56,6 +55,9 @@ def build(work):
         check=True, cwd=ROOT,
     )
     apk = project / "build/outputs/apk/debug/android-debug.apk"
+    with ZipFile(apk) as packaged:
+        if packaged.read("lib/arm64-v8a/" + library.name) != library.read_bytes():
+            raise RuntimeError("The APK does not contain the requested Surface build")
     binary = "aapt.exe" if os.name == "nt" else "aapt"
     tool = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0" / binary
     text = subprocess.check_output([tool, "dump", "badging", apk], text=True, encoding="utf-8")
@@ -165,7 +167,7 @@ def replay(serial, apk, work, modes, frames):
         raise RuntimeError("Expected Android 14+ ARM64")
     if "package:" + PACKAGE in shell("pm", "list", "packages", "-u", PACKAGE).splitlines():
         raise RuntimeError("An existing Surface QA package is present")
-    if "Success" not in adb("install", "-t", str(apk)):
+    if "Success" not in adb("install", "--no-streaming", "-t", str(apk)):
         raise RuntimeError("Isolated installation failed")
     try:
         for index, mode in enumerate(modes):
@@ -206,9 +208,10 @@ if __name__ == "__main__":
         default=["native", "web"],
     )
     parser.add_argument("--frames", type=int, default=60, help="300+ records power through Perfetto")
+    parser.add_argument("--compact", action="store_true", help="Test the smaller Surface bridge")
     args = parser.parse_args()
     if not __debug__ or not 30 <= args.frames <= 1020 or args.frames % 30:
         parser.error("Use assertions and whole 30-frame intervals up to 1020")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as directory:
         work = Path(directory)
-        replay(args.serial, build(work), work, args.mode, args.frames)
+        replay(args.serial, build(work, args.compact), work, args.mode, args.frames)

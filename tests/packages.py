@@ -48,7 +48,6 @@ def check_arm64(image):
             assert offset + length <= len(image)
             loads += 1
     assert loads
-    check_transport(image)
 
 
 def check_transport(image):
@@ -99,7 +98,9 @@ def check(release, windows_only):
             assert [n for n in apk.namelist() if n.endswith(".so")] == ["lib/arm64-v8a/libluma_core.so"]
             lib = apk.getinfo("lib/arm64-v8a/libluma_core.so")
             assert lib.compress_type == 0, "Extracting another copy on install wastes space"
-            check_arm64(apk.read(lib))
+            image = apk.read(lib)
+            check_arm64(image)
+            check_transport(image)
             assert not any(n in apk.namelist() for n in ("assets/studio.js", "assets/studio.css"))
             for file in (ROOT / "web").iterdir():
                 assert apk.read("assets/" + file.name) == file.read_bytes(), file

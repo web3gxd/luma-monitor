@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([switch]$WindowsOnly, [switch]$Gpu, [switch]$Test, [switch]$SurfaceProbe)
+param([switch]$WindowsOnly, [switch]$Gpu, [switch]$Test, [switch]$SurfaceProbe, [switch]$CompactSurface)
+if ($CompactSurface -and !$SurfaceProbe) { throw 'Use -CompactSurface with -Gpu -SurfaceProbe' }
 if ($SurfaceProbe -and (!$Gpu -or $WindowsOnly)) { throw 'Use -SurfaceProbe with -Gpu on an Android build' }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -55,7 +56,12 @@ try {
         $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = $flags
         Invoke-MonitorCargo build --release --target $target
         if ($SurfaceProbe) {
-            Invoke-MonitorCargo build --release --target $target --example android_surface --features surface-bridge
+            $profile = if ($CompactSurface) {
+                # API 30+ test bridge only. Keep the release and the comparison binary intact.
+                $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "$flags -C link-arg=-Wl,--pack-dyn-relocs=android+relr"
+                'surface-small'
+            } else { 'release' }
+            Invoke-MonitorCargo build --profile $profile --target $target --example android_surface --features surface-bridge
         }
         if (!$Gpu) {
             $abi = New-Item -ItemType Directory -Force -Path "$build\jniLibs\arm64-v8a"
