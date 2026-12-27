@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from playwright.sync_api import sync_playwright, expect
 import mock_sony
 from desktop_smoke import ROOT, servers
+from lightroom_smoke import META
 from reconnect_smoke import until
 from io import BytesIO
 from PIL import Image, ImageDraw
@@ -205,6 +206,22 @@ def check(p, url, root, ip):
     expect(p.locator('#pCaption')).to_contain_text('EXT.JPG')
     expect(p.locator('#pPick')).to_be_disabled()
     assert (root/'EXT.xmp').read_text()=='external'
+    # A full Adobe rewrite can retain LUMA's creator name while removing its packet header.
+    side=root/'EXT.xmp'
+    side.write_text(META.format('xmp:CreatorTool="LUMA Monitor" xmp:Rating="4" xmpDM:pick="0"'),encoding='utf8')
+    expect(p.locator('#pPick')).to_be_enabled(timeout=10000)
+    expect(p.locator('#pStars .on')).to_have_count(4)
+    p.keyboard.press('x')
+    p.keyboard.press('3')
+    p.keyboard.press('Control+s')
+    expect(p.locator('#pApply')).to_be_disabled()
+    expect(p.locator('#pApply')).to_have_text('XMP')
+    props=ET.parse(side).getroot()[0][0]
+    assert props.get('{http://ns.adobe.com/xap/1.0/}Rating')=='3'
+    assert props.get('{http://ns.adobe.com/xmp/1.0/DynamicMedia/}pick')=='-1'
+    assert props.get('{http://ns.adobe.com/camera-raw-settings/1.0/}Exposure2012')=='+0.55'
+    assert (root/'EXT.ARW').read_bytes()==RAW and (root/'EXT.JPG').read_bytes()==JPEG
+    print('PASS Adobe rewrite through the packaged folder watcher, controls and Ctrl+S',flush=True)
     for i in range(4):
         (root/f'DSC123{i}.jpg').write_bytes(base)
     expect(p.locator('#pCaption')).to_contain_text('DSC1233.jpg')

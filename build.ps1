@@ -57,6 +57,7 @@ if (!$WindowsOnly) {
     Copy-Item -LiteralPath "$PSScriptRoot\android\build\outputs\apk\release\android-release.apk" -Destination "$stage\$name.apk"
 }
 
+Copy-Item -Recurse -LiteralPath "$PSScriptRoot\windows\LUMA Selection.lrplugin" -Destination "$stage\$name"
 $archive = "$name Windows.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory("$stage\$name", "$stage\$archive", [IO.Compression.CompressionLevel]::Optimal, $true)
 

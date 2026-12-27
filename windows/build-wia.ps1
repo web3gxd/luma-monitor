@@ -11,7 +11,7 @@ $output = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\..\build\nati
 Push-Location -LiteralPath $output.FullName
 try {
     & cl.exe /nologo /std:c++17 /W4 /O2 /MT /LD /EHsc /utf-8 "/I$Jdk\include" "/I$Jdk\include\win32" `
-        "$PSScriptRoot\wia.cpp" "$PSScriptRoot\thumbnail.cpp" /Fe:lumawia.dll /link ole32.lib oleaut32.lib wiaguid.lib windowscodecs.lib
+        "$PSScriptRoot\wia.cpp" "$PSScriptRoot\thumbnail.cpp" "$PSScriptRoot\catalog.cpp" /Fe:lumawia.dll /link ole32.lib oleaut32.lib wiaguid.lib windowscodecs.lib winsqlite3.lib
     if ($LASTEXITCODE) { throw "WIA build failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location

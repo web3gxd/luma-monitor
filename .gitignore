@@ -31,6 +31,12 @@ __pycache__/
 *.DNG
 *.xmp
 *.XMP
+*.lrcat
+*.lrcat-*
+*.lrcat.*
+*.lrdata/
+*.acr
+*.agprefs
 *.cube
 *.mp4
 *.mov

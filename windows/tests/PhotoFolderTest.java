@@ -240,9 +240,47 @@ public final class PhotoFolderTest {
         assert folder.command("list:"+rev, app).equals("{}");
     }
 
+    private static void picker(Path root, PhotoFolder folder, Monitor app) throws Exception {
+        Path raw=root.resolve("A.ARW"), jpg=root.resolve("A.JPG"), xmp=root.resolve("A.xmp");
+        String xml="""
+            <x:xmpmeta xmlns:x="adobe:ns:meta/">
+              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+                  xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                  crs:Exposure2012="+0.55"><xmp:Rating>3</xmp:Rating></rdf:Description>
+              </rdf:RDF>
+            </x:xmpmeta>
+            """;
+        byte[] packet=xml.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] original=java.nio.ByteBuffer.allocate(26+packet.length).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putShort((short)0x4949).putShort((short)42).putInt(8).putShort((short)1)
+            .putShort((short)700).putShort((short)1).putInt(packet.length).putInt(26)
+            .putInt(0).put(packet).array();
+        Files.write(raw,original);
+        Files.write(jpg,JPEG);
+        folder.select(java.util.List.of(raw,jpg));
+        assert folder.command("list:0",app).contains("\"rating\":3,\"pick\":0");
+        Files.write(root.resolve("B.JPG"),JPEG);
+        Files.writeString(xmp,xml.replace(">3<",">4<"));
+        folder.select(java.util.List.of(raw));
+        String list=folder.command("list:0",app);
+        assert list.contains("\"rating\":4,\"pick\":0") && !list.contains("B.JPG");
+        folder.command("rate:1:4:1",app);
+        String data=Files.readString(xmp);
+        assert data.startsWith("<?luma-selection 4 1?>") && data.contains("crs:Exposure2012=\"+0.55\"");
+        assert data.contains("xmpDM:pick=\"1\"") && data.contains("xmp:Rating=\"4\"");
+        folder.open(root);
+        assert folder.command("list:0",app).contains("\"rating\":4,\"pick\":1");
+        folder.command("rate:1:4:-1",app);
+        data=Files.readString(xmp);
+        assert data.startsWith("<?luma-selection 4 -1?>") && data.indexOf("luma-selection")==data.lastIndexOf("luma-selection");
+        assert java.util.Arrays.equals(original, Files.readAllBytes(raw));
+        assert java.util.Arrays.equals(JPEG, Files.readAllBytes(jpg));
+    }
+
     public static void main(String[] args) throws Exception {
         for (String test : args.length > 0 ? args : new String[]{"write", "reconnect", "unsupported",
-                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "flags", "remap", "rescan"}) {
+                "delete", "raw", "jpg", "sidecar", "replacedFirst", "reopen", "unnamed", "largeRaw", "catalogue", "flags", "picker", "remap", "rescan"}) {
             Path temp = Files.createTempDirectory("LUMA-Folder-");
             Path root = Files.createDirectory(temp.resolve("session"));
             PhotoTest.Camera camera = new PhotoTest.Camera();
@@ -257,6 +295,7 @@ public final class PhotoFolderTest {
                     case "reopen" -> reopen(root, folder, app, camera);
                     case "unnamed" -> unnamed(root, folder, app, camera);
                     case "largeRaw" -> largeRaw(root, folder, app, camera);
+                    case "picker" -> picker(root, folder, app);
                     case "flags" -> flags(root, folder, app);
                     case "catalogue" -> catalogue(root, folder, app);
                     case "remap" -> remap(root, folder, app, camera);

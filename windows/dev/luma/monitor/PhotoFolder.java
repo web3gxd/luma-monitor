@@ -7,6 +7,9 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import javax.swing.JFileChooser;
 import javax.swing.JDialog;
 import static java.nio.file.StandardWatchEventKinds.*;
@@ -35,9 +38,12 @@ final class PhotoFolder implements AutoCloseable {
     private long connection;
     private final Set<Path> published = new HashSet<>();
     private final Map<Long,byte[]> cache = new LinkedHashMap<>();
-    private record Rating(int stars, int pick) {}
+    record Rating(int stars, int pick) {}
     private static final Rating UNRATED = new Rating(0,0);
     private final Map<Long,Rating> ratings = new HashMap<>();
+    private Catalog catalog=new Catalog();
+    private Map<String,String> selection=Map.of();
+    private final Map<Asset,Rating> baseMarks=new HashMap<>();
     private Monitor.PhotoFile waiting;
     private long dirty;
 
@@ -62,7 +68,7 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     private boolean choose() throws Exception {
-        Path[] selection = {null};
+        var chosen = new ArrayList<Path>();
         EventQueue.invokeAndWait(() -> {
             JFileChooser chooser = new JFileChooser(root == null ? null : root.toFile()) {
                 @Override protected JDialog createDialog(java.awt.Component parent) {
@@ -72,14 +78,37 @@ final class PhotoFolder implements AutoCloseable {
                 }
             };
             chooser.setDialogTitle("LUMA Monitor · Папка съёмки");
-            chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+            chooser.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+            chooser.setMultiSelectionEnabled(true);
             chooser.setAcceptAllFileFilterUsed(false);
-            if (chooser.showDialog(null,"Выбрать папку") == JFileChooser.APPROVE_OPTION)
-                selection[0] = chooser.getSelectedFile().toPath();
+            chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Папка или кадры ARW / JPEG", "arw","jpg","jpeg"));
+            if (chooser.showDialog(null,"Открыть") == JFileChooser.APPROVE_OPTION)
+                for (var file : chooser.getSelectedFiles()) chosen.add(file.toPath());
         });
-        if (selection[0] == null) return false;
-        open(selection[0]);
+        if (chosen.isEmpty()) return false;
+        select(chosen);
         return true;
+    }
+
+    synchronized void select(List<Path> chosen) throws IOException {
+        Path first=chosen.get(0);
+        if (chosen.size()==1 && Files.isDirectory(first)) { open(first); return; }
+        Map<String,String> names=new HashMap<>();
+        for (Path path : chosen) {
+            String name=path.getFileName().toString();
+            if (!path.getParent().equals(first.getParent()) || !Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)
+                    || !name.matches("(?i).+\\.(arw|jpe?g)"))
+                throw new IOException("Выбери кадры из одной папки");
+            String key=stem(name);
+            if (name.toUpperCase(Locale.ROOT).endsWith(".ARW")) names.putIfAbsent(key,"");
+            else {
+                String prior=names.put(key,name);
+                if (prior!=null && !prior.isEmpty() && !prior.equalsIgnoreCase(name))
+                    throw new IOException("Выбери один JPEG на пару");
+            }
+        }
+        open(first.getParent(),names);
     }
 
     // A disconnected volume can be replaced by another one with the same drive letter.
@@ -98,6 +127,10 @@ final class PhotoFolder implements AutoCloseable {
     }
 
     synchronized void open(Path folder) throws IOException {
+        open(folder,Map.of());
+    }
+
+    private void open(Path folder, Map<String,String> chosen) throws IOException {
         Path next = folder.toRealPath();
         if (waiting != null) saveWaiting();
         Object nextId = identity(next);
@@ -105,7 +138,7 @@ final class PhotoFolder implements AutoCloseable {
         WatchService events = next.getFileSystem().newWatchService();
         try {
             next.register(events, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE);
-            Index index = readDirectory(next);
+            Index index = readDirectory(next,chosen);
             if (!nextId.equals(identity(next))) throw new IOException("Папка изменилась во время открытия");
             // Keep the old selection until the new folder can be read in full.
             if (!same) close();
@@ -115,6 +148,9 @@ final class PhotoFolder implements AutoCloseable {
             rootId = nextId;
             dirty = 0;
             published.clear();
+            selection=chosen;
+            catalog=Catalog.load(root);
+            baseMarks.clear();
             apply(index, same);
         } finally {
             if (watch != events) events.close();
@@ -125,24 +161,41 @@ final class PhotoFolder implements AutoCloseable {
         return file.substring(0,file.lastIndexOf('.')).toUpperCase(Locale.ROOT);
     }
 
-    private record Index(Map<String,Asset> jpgs, Map<String,Asset> raws, Set<String> sidecars) {}
+    private record Index(Map<String,Asset> jpgs, Map<String,Asset> raws, Set<String> sidecars,
+                         Set<String> ambiguous) {}
 
-    private static Index readDirectory(Path folder) throws IOException {
+    private static Index readDirectory(Path folder, Map<String,String> chosen) throws IOException {
         Map<String,Asset> jpgs = new HashMap<>(), raws = new HashMap<>();
-        Set<String> sidecars = new HashSet<>();
+        Set<String> sidecars = new HashSet<>(), ambiguous = new HashSet<>();
         try (DirectoryStream<Path> files = Files.newDirectoryStream(folder)) {
             for (Path file : files) {
                 String name = file.getFileName().toString().toUpperCase(Locale.ROOT);
-                if (name.endsWith(".XMP")) sidecars.add(stem(name));
                 boolean raw = name.endsWith(".ARW");
-                if (!raw && !name.endsWith(".JPEG") && !name.endsWith(".JPG")) continue;
+                if (!raw && !name.endsWith(".JPEG") && !name.endsWith(".JPG") && !name.endsWith(".XMP")) continue;
+                String key=stem(name);
+                if (!chosen.isEmpty() && !chosen.containsKey(key)) continue;
+                if (name.endsWith(".XMP")) {sidecars.add(key);continue;}
                 Asset asset = Asset.read(file);
                 if (asset == null || asset.size < 4) continue;
-                if (raw) raws.put(stem(name), asset);
-                else if (asset.size <= 128L*1024*1024) jpgs.put(stem(name), asset);
+                if (raw) {
+                    if (raws.put(key,asset)!=null) ambiguous.add(key);
+                } else if (asset.size <= 128L*1024*1024) {
+                    Asset prior=jpgs.putIfAbsent(key,asset);
+                    if (prior!=null) {
+                        // Two JPEGs may have different crops. Never associate their marks with one RAW.
+                        ambiguous.add(key);
+                        String preferred=chosen.getOrDefault(key,"");
+                        if (preferred.isEmpty()?name.endsWith(".JPG"):name.equalsIgnoreCase(preferred))
+                            jpgs.put(key,asset);
+                    }
+                }
             }
         }
-        return new Index(jpgs, raws, sidecars);
+        if (!chosen.isEmpty()) jpgs.entrySet().removeIf(entry->{
+            String requested=chosen.get(entry.getKey());
+            return !requested.isEmpty() && !requested.equalsIgnoreCase(entry.getValue().name());
+        });
+        return new Index(jpgs, raws, sidecars, ambiguous);
     }
 
     private void apply(Index index, boolean refreshRatings) {
@@ -151,7 +204,7 @@ final class PhotoFolder implements AutoCloseable {
         Map<Long,Shot> next = new HashMap<>();
         for (var entry : index.jpgs.entrySet()) {
             String key = entry.getKey();
-            Asset jpg = entry.getValue(), raw = index.raws.get(key);
+            Asset jpg = entry.getValue(), raw = index.ambiguous.contains(key)?null:index.raws.get(key);
             Shot old = previous.get(key);
             boolean same = old != null && old.jpg.equals(jpg) && (old.raw == null || old.raw.equals(raw));
             long id = same ? old.id : ++serial;
@@ -161,9 +214,10 @@ final class PhotoFolder implements AutoCloseable {
         for (Shot shot : next.values()) if (shot.raw != null) singles--;
         if (refreshRatings || !shots.equals(next) || rawOnly!=singles) {
             ratings.keySet().retainAll(next.keySet());
+            baseMarks.keySet().retainAll(new HashSet<>(index.raws.values()));
             for (Shot shot : next.values()) {
-                if (refreshRatings || !ratings.containsKey(shot.id))
-                    ratings.put(shot.id, index.sidecars.contains(stem(shot.jpg.name())) ? readRating(shot) : UNRATED);
+                if (refreshRatings || !shot.equals(shots.get(shot.id)))
+                    ratings.put(shot.id, index.sidecars.contains(stem(shot.jpg.name())) ? readRating(shot) : base(shot));
             }
             rawOnly = singles;
             shots.clear();
@@ -188,26 +242,69 @@ final class PhotoFolder implements AutoCloseable {
             "xmp:CreatorTool=\"LUMA Monitor\" xmp:Rating=\""+rating.stars+"\"/>\n</rdf:RDF>\n</x:xmpmeta>\n";
     }
 
-    // Recognize only our exact sidecars. Other editors may have added metadata.
+    private static String marker(Rating r) {
+        return "<?luma-selection "+r.stars+" "+r.pick+"?>\n";
+    }
+
+    // The Lightroom plugin accepts only this exact packet. Any subsequent edit invalidates the handoff.
+    private static String packet(Rating mark, String xml) {
+        String head=marker(mark);
+        try {
+            var hash=MessageDigest.getInstance("SHA-256");
+            hash.update(head.getBytes(StandardCharsets.UTF_8));
+            String digest=HexFormat.of().formatHex(hash.digest(xml.getBytes(StandardCharsets.UTF_8)));
+            return head+"<?luma-sha256 "+digest+"?>\n"+xml;
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
     private static final Rating FOREIGN = new Rating(-1,0);
     private static final Map<String,Rating> OWN_XMP = new HashMap<>();
     static {
         for (int stars=0; stars<=5; stars++) for (int pick=-1; pick<=1; pick++) {
             Rating mark = new Rating(stars, pick);
             OWN_XMP.put(xmp(mark), mark);
+            OWN_XMP.put(marker(mark)+xmp(mark), mark);
+            OWN_XMP.put(packet(mark,xmp(mark)), mark);
         }
     }
 
-    private static Rating readRating(Shot s) {
-        Path file=sidecar(s);
+    private Rating base(Shot s) {
+        if (s.raw==null) return UNRATED;
+        return baseMarks.computeIfAbsent(s.raw,raw->{
+            Rating mark=catalog.marks.get(stem(raw.name()));
+            return mark!=null ? mark : new Rating(PhotoMetadata.stars(raw.path),0);
+        });
+    }
+
+    private record Sidecar(Rating rating, PhotoMetadata metadata) {}
+
+    private Sidecar readSidecar(Shot s, Asset file) throws IOException {
+        if (file==null) {
+            if (!Files.notExists(sidecar(s),LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Недоступный XMP");
+            return new Sidecar(base(s),null);
+        }
+        if (file.size>4*1024*1024) throw new IOException("XMP превышает 4 МиБ");
+        String text=Files.readString(file.path);
+        Rating own=OWN_XMP.get(text);
+        if (own!=null) return new Sidecar(own,null);
+        // Adobe may retain CreatorTool while replacing both the namespace prefixes and the packet.
+        PhotoMetadata metadata=new PhotoMetadata(text);
+        Rating mark=metadata.rating(()->base(s));
+        if (text.contains("<?luma-selection") || text.contains("<?luma-sha256")) {
+            int start=text.indexOf('\n',marker(mark).length());
+            if (start<0 || !text.equals(packet(mark,text.substring(start+1))))
+                throw new IOException("Контрольная сумма XMP изменилась");
+        }
+        return new Sidecar(mark,metadata);
+    }
+
+    private Rating readRating(Shot s) {
         try {
-            var info=Files.readAttributes(file,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
-            if (info.isRegularFile() && info.size()<1024)
-                return OWN_XMP.getOrDefault(Files.readString(file), FOREIGN);
-        } catch (NoSuchFileException missing) {
-            return UNRATED;
-        } catch (IOException ignored) {}
-        return FOREIGN;
+            return readSidecar(s,Asset.read(sidecar(s))).rating;
+        } catch (IOException ignored) { return FOREIGN; }
     }
 
     private String rate(String cmd) throws IOException {
@@ -220,12 +317,24 @@ final class PhotoFolder implements AutoCloseable {
         Path target=sidecar(s);
         Path temp=Files.createTempFile(root,".luma-",".part");
         try {
-            Files.writeString(temp,xmp(stars));
-            requireRoot();
-            boolean exists = Files.exists(target,LinkOption.NOFOLLOW_LINKS);
-            Rating disk = readRating(s);
-            if (disk.stars<0 || !disk.equals(ratings.get(s.id)))
+            Asset before=Asset.read(target);
+            boolean exists = before!=null;
+            Sidecar disk=readSidecar(s,before);
+            // The folder watcher may already have seen a newer version than the tab saving this edit.
+            Rating expected=parts.length==6 ? new Rating(Integer.parseInt(parts[4]),Integer.parseInt(parts[5]))
+                    : ratings.get(s.id);
+            if (!disk.rating.equals(expected) || !disk.rating.equals(ratings.get(s.id)))
                 throw new IOException("XMP изменился в другой программе. Файл сохранён без изменений");
+            String output=disk.metadata==null ? xmp(stars) : disk.metadata.write(stars);
+            if (disk.metadata!=null && !new PhotoMetadata(output).rating(UNRATED).equals(stars))
+                throw new IOException("Не удалось проверить XMP");
+            byte[] data=packet(stars,output).getBytes(StandardCharsets.UTF_8);
+            if (data.length>4*1024*1024)
+                throw new IOException("XMP превышает 4 МиБ. Сохранение отменено");
+            Files.write(temp,data);
+            requireRoot();
+            if (!s.jpg.unchanged() || !s.raw.unchanged() || (exists && !before.unchanged()))
+                throw new IOException("Файлы изменились во время записи");
             if (exists) {
                 Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             } else Files.move(temp,target);
@@ -283,6 +392,7 @@ final class PhotoFolder implements AutoCloseable {
         if (saved==null) throw new IOException("Файл перемещён сразу после записи. Проверь папку");
         if (second) pairs.remove(key); else if (named) pairs.put(key,saved);
         published.add(dest.getFileName());
+        if (!selection.isEmpty()) selection.put(stem(saved.name()),"");
         // Direct captures only change one pair, even in a folder with thousands of frames.
         if (jpeg) {
             long id=++serial;
@@ -295,7 +405,9 @@ final class PhotoFolder implements AutoCloseable {
             for (var entry : shots.entrySet()) {
                 Shot s=entry.getValue();
                 if (second && s.raw==null && s.jpg.equals(first)) {
-                    entry.setValue(new Shot(s.id,s.jpg,saved));
+                    Shot pair=new Shot(s.id,s.jpg,saved);
+                    entry.setValue(pair);
+                    ratings.put(s.id,readRating(pair));
                     matched=true;
                     break;
                 }
@@ -306,10 +418,14 @@ final class PhotoFolder implements AutoCloseable {
         return dest;
     }
 
+    private void restoreWatch() throws IOException {
+        open(root,selection);
+    }
+
     private void updates() throws IOException {
         requireRoot();
         if (watch == null) {
-            open(root);
+            restoreWatch();
             return;
         }
         WatchKey key;
@@ -330,13 +446,13 @@ final class PhotoFolder implements AutoCloseable {
             if (!key.reset()) {
                 watch.close();
                 watch = null;
-                open(root);
+                restoreWatch();
                 return;
             }
         }
         published.clear();
         if (overflow || dirty!=0 && System.nanoTime()-dirty>150_000_000L) {
-            apply(readDirectory(root), overflow);
+            apply(readDirectory(root,selection), overflow);
             dirty=0;
         }
         if (!overflow && !sidecars.isEmpty()) {
@@ -372,6 +488,8 @@ final class PhotoFolder implements AutoCloseable {
         StringBuilder json = new StringBuilder(160 + Math.min(shots.size(),65536)*64);
         json.append("{\"folder\":").append(quote(root.toString()))
             .append(",\"revision\":").append(revision).append(",\"saved\":").append(quote(latest))
+            .append(",\"catalogWarning\":").append(quote(catalog.warning))
+            .append(",\"subset\":").append(!selection.isEmpty())
             .append(",\"rawOnly\":").append(rawOnly).append(",\"items\":[");
         for (Shot shot : shots.values().stream().sorted(Comparator.comparing((Shot s)->s.jpg.modified)
                 .thenComparing(s->s.jpg.name())).toList()) {
@@ -429,6 +547,9 @@ final class PhotoFolder implements AutoCloseable {
         published.clear();
         shots.clear();
         ratings.clear();
+        selection=Map.of();
+        baseMarks.clear();
+        catalog=new Catalog();
         cache.clear();
         rawOnly=0;
         dirty=0;

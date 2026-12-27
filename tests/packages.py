@@ -46,6 +46,9 @@ def check(release, windows_only):
         assert sorted(members) == sorted(expected), "Wrong ZIP layout or stale files"
         for name in ("LUMA Monitor.exe", "app/monitor.jar", "app/lumawia.dll", "runtime/bin/server/jvm.dll"):
             assert f"{NAME}/{name}" in expected, name
+        plugin = "LUMA Selection.lrplugin"
+        for name in ("Info.lua", "Import.lua"):
+            assert (app / plugin / name).read_bytes() == (ROOT / "windows" / plugin / name).read_bytes(), name
         for name, file in expected.items():
             assert portable.read(name) == file.read_bytes(), name
     with ZipFile(app / "app/monitor.jar") as jar:

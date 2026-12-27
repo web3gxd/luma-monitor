@@ -11,7 +11,7 @@ panel.innerHTML=`
   <button id="pBack" title="Вернуться в видеомонитор">‹ Видео</button>
   <div class="divider"></div>
   <button id="pSony" title="Подключение Sony">Sony</button>
-  <button id="pDir" data-icon="folder"><span id="pFolderName">Выбрать папку</span></button>
+  <button id="pDir" data-icon="folder"><span id="pFolderName">Папка или файлы</span></button>
  </div>
  <div class="group">
   <button id="pLive" title="Вернуться к Live View (L)">LIVE</button>
@@ -65,10 +65,11 @@ panel.innerHTML=`
  <hr>
  <label>Скопы<select id="pCharts"><option value="both">RGB + Waveform</option><option value="hist">RGB</option><option value="wave">Waveform</option></select></label>
  <label>Мигание<select id="pLimits"><option value="0">0 / 255</option><option value="2">2% / 98%</option><option value="5">5% / 95%</option></select></label>
+ <label>Быстрый отбор · XMP и следующий кадр<input id="pQuick" type="checkbox"></label>
  <label>После оценки перейти дальше<input id="pAdvance" type="checkbox"></label>
  <label>Сохранять зум между кадрами<input id="pKeep" type="checkbox"></label>
  <p>При увеличении, отборе и ручном просмотре таймер останавливается. L возвращает эфир. Колесо меняет масштаб, двойной клик переключает 1:1. Tab скрывает панели.</p>
- <p>← → листают. P выбрать, X отклонить, U очистить флаг. 0–5 звёзд. Ctrl+S записывает XMP для ARW. Чужие XMP защищены. Применяй оценки перед выходом.</p>
+ <p>← → листают. P выбрать, X отклонить, U очистить флаг. 0–5 звёзд. Ctrl+S записывает XMP для ARW. В быстром режиме каждая отметка сохраняется сразу. В Lightroom Classic выбери ARW и вызови «Отбор LUMA» в меню дополнительных модулей.</p>
 </div>`;
 document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
@@ -80,7 +81,7 @@ let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,cl
 let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
 const edits=new Map(),thumbnails=new Map();
 const key='photoPrefs';
-const fields=['pDelay','pCharts','pLimits','pAdvance','pKeep'];
+const fields=['pDelay','pCharts','pLimits','pQuick','pAdvance','pKeep'];
 let prefs={charts:true,clip:false};
 try {Object.assign(prefs,JSON.parse(preference(key)||'{}'));}catch{}
 const remember=()=>setPreference(key,JSON.stringify(prefs));
@@ -203,11 +204,11 @@ function move(step){
     const shot=list[index<0?(step<0?list.length-1:0):index+step];
     if(shot)openShot(shot);
 }
-function edit(changes){
+async function edit(changes){
     const shot=current();
-    if(!review||!shot||saving||opening)return;
+    if(!review||!shot||saving||opening||changing)return;
     if(!shot.raw)return showError('Для записи XMP нужна пара ARW + JPEG');
-    if(shot.rating<0)return showError('У снимка уже есть сторонний XMP');
+    if(shot.rating<0)return showError('Этот XMP содержит несовместимые метки. Исходный файл защищён');
     stopTimer();
     const m=mark(shot);
     const list=filtered(),next=list[list.indexOf(shot)+1];
@@ -215,32 +216,40 @@ function edit(changes){
     if(value.rating===shot.rating&&value.pick===shot.pick)edits.delete(shot.id);
     else edits.set(shot.id,value);
     renderRoll();
-    if(prefs.pAdvance&&next)openShot(next);
+    if(prefs.pQuick&&edits.has(shot.id)){
+        const written=await saveMarks(shot.id);
+        if(!written||!review||opening||current()?.id!==shot.id)return;
+    }
+    if((prefs.pQuick||prefs.pAdvance)&&next)openShot(items.find(i=>i.id===next.id));
 }
 for(let n=1;n<=5;n++){
     const b=document.createElement('button');b.textContent='★';b.title=n+' из 5';
     b.onclick=()=>edit({rating:mark(current()).rating===n?0:n});$('pStars').append(b);
 }
 action('pPick',()=>edit({pick:1}));action('pReset',()=>edit({pick:0}));action('pReject',()=>edit({pick:-1}));
-action('pApply',async()=>{
+action('pApply',()=>saveMarks());
+async function saveMarks(only){
     if(saving||!edits.size)return;
     saving=true;renderRoll();let count=0,err='';
     try{
         if(fetching)await fetching.catch(()=>{});
         if(!edits.size)return;
         for(const [id,m] of edits){
+            if(only!==undefined&&id!==only)continue;
             try{
-                const r=await command('rate:'+id+':'+m.rating+':'+m.pick);
-                if(!r.ok)throw Error('Папка недоступна');
                 const shot=items.find(i=>i.id===id);
-                if(shot)Object.assign(shot,m);
+                if(!shot?.raw||shot.rating<0)throw Error('Пара ARW + JPEG недоступна');
+                const r=await command(['rate',id,m.rating,m.pick,shot.rating,shot.pick].join(':'));
+                if(!r.ok)throw Error('Папка недоступна');
+                Object.assign(shot,m);
                 edits.delete(id);count++;
             }catch(e){err=e.message;}
         }
         if(err)showError('Записано '+count+' · '+err);
-        else {showError('');notify('XMP сохранены · '+count);}
+        else {showError('');if(only===undefined)notify('XMP сохранены · '+count);}
+        return count;
     }finally{saving=false;renderRoll();}
-});
+}
 function stopTimer(){clearTimeout(holdTimer);$('pCaption').getAnimations({subtree:true}).forEach(a=>a.cancel());}
 function autoReturn(){
     stopTimer();
@@ -329,7 +338,11 @@ action('pFit',()=>zoomAt(1));action('pOne',()=>zoomAt(one()));
 action('pMinus',()=>zoomAt(scale/1.35));action('pPlus',()=>zoomAt(scale*1.35));
 action('pNext',()=>move(1));action('pPrev',()=>move(-1));
 action('pLive',live);
-$('pFilter').onchange=()=>{renderRoll();$('pFilter').blur();};
+$('pFilter').onchange=()=>{
+    renderRoll();$('pFilter').blur();
+    const list=filtered();
+    if(review&&list.length&&!list.includes(current()))openShot(list[0]);
+};
 function drawScopes(data){
     if(prefs.pCharts!=='wave')scope($('pHist'),'rgb',data);
     if(prefs.pCharts!=='hist')scope($('pWave'),'wave',data);
@@ -423,6 +436,7 @@ async function sync(choose=false){
         if(!data.items)return;
         folderReady=!!data.folder;
         const changed=folder!==data.folder;
+        if(choose)$('pFilter').value='all';
         if(changed)for(const id of thumbnails.keys())releaseThumbnail(id);
         const ids=new Set(items.map(i=>i.id));
         if(!changed&&edits.size){
@@ -440,20 +454,28 @@ async function sync(choose=false){
         items=data.items;
         if(changed){
             folder=data.folder;
-            $('pFolderName').textContent=folder?folder.split(/[\\/]/).pop()||folder:'Выбрать папку';
+            $('pFolderName').textContent=folder?folder.split(/[\\/]/).pop()||folder:'Папка или файлы';
             $('pDir').title=folder;
             selected=null;edits.clear();$('pFilter').value='all';
             if(review)live();
         }
         rev=data.revision||0;
         const fresh=items.filter(i=>!ids.has(i.id)).pop();
+        if(choose||changed){
+            $('pFolderName').textContent=(folder.split(/[\\/]/).pop()||folder)+(data.subset?' · '+items.length:'');
+            if(data.catalogWarning)showError(data.catalogWarning);
+            else if(data.subset&&!items.length)showError('Для выбранных ARW нет JPEG с тем же именем');
+            else if(!online)notify('Кадров · '+items.length+'    Выбрано · '+items.filter(i=>i.pick===1).length);
+        }
         if(review&&!current())live();
         if(data.saved){
             delay=40;
             if(data.saved.endsWith('.ARW')&&data.rawOnly)notify('ARW сохранён · ожидаю JPEG');
         }else if(changed&&data.rawOnly)notify('ARW без JPEG · '+data.rawOnly+'. Для просмотра нужна пара.');
         controls();
-        if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
+        if(choose&&items.length&&!online&&(changed||!current()))openShot(items[0]);
+        else if(choose&&current())renderRoll();
+        else if(fresh && (changed&&!online||!changed&&(+prefs.pDelay!==0||!online)))openShot(fresh,!changed);
         else renderRoll();
     }catch(e){
         if(!choose){folderReady=false;controls();}
@@ -466,7 +488,10 @@ action('pDir',async()=>{
     if(changing||saving)return;
     const session=run;
     if(fetching)await fetching.catch(()=>{});
-    if(session===run&&!edits.size)await sync(true);
+    if(session===run&&!edits.size){
+        panel.inert=true;
+        try{await sync(true);}finally{panel.inert=false;}
+    }
 });
 async function closeStudio(){
     if(saving||changing)return;
@@ -489,7 +514,7 @@ async function closeStudio(){
     objectUrl=null;img.removeAttribute('src');mask.width=1;mask.height=1;
     for(const id of thumbnails.keys())releaseThumbnail(id);
     edits.clear();items=[];selected=null;rev=0;folder='';folderReady=false;renderRoll();
-    $('pFolderName').textContent='Выбрать папку';
+    $('pFolderName').textContent='Папка или файлы';
     if(!videoFull&&document.fullscreenElement)document.exitFullscreen().catch(()=>{});
     if(pausedVideo)video.play().catch(()=>{});
     if(wasReview)resumeLive();

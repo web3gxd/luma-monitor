@@ -213,7 +213,7 @@ def check(page):
     expect(page.locator("#pApply")).to_have_text("Записать XMP · 1")
     page.keyboard.press("Control+s")
     expect(page.locator("#pApply")).to_have_text("XMP")
-    assert saved == ["rate:4:5:1", "rate:3:2:-1", "rate:3:2:-1"], saved
+    assert saved == ["rate:4:5:1:0:0", "rate:3:2:-1:0:0", "rate:3:2:-1:0:0"], saved
     expect(page.locator("#pNotice")).to_be_hidden()
     print("PASS retry just the unsaved ratings and flags")
     page.locator(".roll button").first.click()
@@ -222,6 +222,43 @@ def check(page):
     page.keyboard.press("5")
     expect(page.locator("#pApply")).to_be_disabled()
     print("PASS JPEG-only review cannot accumulate unsavable edits")
+    page.click("#pSetup")
+    page.check("#pQuick")
+    page.click("#pSetup")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_contain_text("DSC00002.JPG")
+    # A directory watch can replace all JS objects between a key press and the write.
+    def hold_list(conflict):
+        page.evaluate("""snapshot=>{
+            const original=window.fetch;
+            window.flushList=null;
+            window.fetch=(url,options)=>{
+                if(!url.startsWith('/photos?list:'))return original(url,options);
+                window.fetch=original;
+                return new Promise(resolve=>window.flushList=()=>resolve(Response.json(snapshot)));
+            };
+        }""", dict(folder="Test",revision=7 if conflict else 6,
+                    items=[dict(s,pick=-1) if s["id"]==3 and conflict else s for s in shots]))
+        page.wait_for_function("!!window.flushList",timeout=5000)
+    hold_list(False)
+    page.keyboard.press("p")
+    page.evaluate("window.flushList()")
+    expect(caption).to_contain_text("DSC00003.JPG")
+    assert saved[-1] == "rate:2:0:1:0:0", saved
+    # In a conflicting snapshot the pending mark must not be written or advance the selection.
+    count=len(saved)
+    hold_list(True)
+    page.keyboard.press("p")
+    page.evaluate("window.flushList()")
+    expect(page.locator("#pNotice")).to_contain_text("изменились")
+    expect(caption).to_contain_text("DSC00003.JPG")
+    assert len(saved)==count
+    print("PASS quick selection with simultaneous folder refresh and external conflict")
+    expect(page.locator("#pApply")).to_be_disabled()
+    page.click("#pSetup")
+    page.uncheck("#pQuick")
+    page.click("#pSetup")
+    print("PASS quick culling saves a single mark before advancing")
     page.click("#pBack")
     expect(page.locator("#pNotice")).to_have_text("Pending write")
     expect(page.locator("#studio")).to_be_visible()
