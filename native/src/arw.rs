@@ -131,6 +131,7 @@ fn jpeg(
 }
 
 /// WIC scales the specified slice without applying EXIF rotation itself.
+#[cfg(any(feature = "host", test))]
 pub(crate) fn thumbnail_orientation(
     file: &mut (impl Read + Seek),
     span: &Range<u64>,

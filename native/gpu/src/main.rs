@@ -452,7 +452,7 @@ fn main() -> Result<()> {
     let backend = match args.next().as_deref() {
         Some("dx12") => Backends::DX12,
         Some("vulkan") => Backends::VULKAN,
-        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations]".into()),
+        _ => return Err("Usage: luma-render <dx12|vulkan> <fixtures> [0..1024 iterations] [clean|peak|wave|copy|ptp:port]".into()),
     };
     let dir = PathBuf::from(args.next().ok_or("missing fixture directory")?);
     let n = args

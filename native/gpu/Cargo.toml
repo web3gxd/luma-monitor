@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+luma-core = { path = "..", default-features = false }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = "1.0.3"
 half = { version = "2.7.1", default-features = false }

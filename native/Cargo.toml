@@ -7,12 +7,16 @@ publish = false
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = ["host"]
+host = ["dep:jni", "dep:bytemuck", "dep:windows"]
+
 [dependencies]
-bytemuck = "1"
-jni = { version = "0.22.5", default-features = false }
+bytemuck = { version = "1", optional = true }
+jni = { version = "0.22.5", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+windows = { version = "0.62.2", optional = true, features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
 
 [profile.release]
 opt-level = "s"

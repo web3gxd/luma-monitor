@@ -248,6 +248,14 @@ impl Session {
         Ok(&self.data[..n])
     }
 
+    /// Borrow the JPEG until the next request. WIC accepts a mutable input
+    /// region even for a decoder that only reads it. No trailing focus data
+    /// or bytes from an earlier, longer response are part of this borrow.
+    pub fn preview(&mut self, allow_grace: bool) -> Result<Option<&mut [u8]>, Error> {
+        let n = self.transact(0x1009, None, &[0xffffc002], None, allow_grace)?;
+        Ok(crate::frame::jpeg_range(&self.data[..n]).map(|range| &mut self.data[range]))
+    }
+
     /// The caller owns the destination and must discard it if the final response fails.
     pub fn read_photo(&mut self, size: usize, write: &mut Sink<'_>) -> Result<(), Error> {
         if !(1..=PHOTO_LIMIT).contains(&size) {
@@ -586,6 +594,39 @@ mod tests {
                 Err(Error::Io(_))
             ));
             assert!(cancel.is_closed());
+        }
+    }
+
+    #[test]
+    fn decoder_borrows_only_the_current_jpeg() {
+        let (mut session, c, _e) = pair();
+        let image = [0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9];
+        let wrapper = [8, 0, 0, 0, image.len() as u8, 0, 0, 0];
+        let packet = [&wrapper[..], &image, &image].concat();
+        for (i, data) in [packet.as_slice(), &image[..3], &image]
+            .into_iter()
+            .enumerate()
+        {
+            let tid = (i as u32).to_le_bytes();
+            send(
+                &c,
+                9,
+                &[&tid[..], &(data.len() as u64).to_le_bytes()].concat(),
+            );
+            send(&c, 12, &[&tid[..], data].concat());
+            send(&c, 7, &[&[1, 32][..], &tid].concat());
+            let frame = session.preview(true).unwrap();
+            let expected = if i == 1 { None } else { Some(&image[..]) };
+            assert_eq!(frame.as_deref(), expected);
+            if let Some(frame) = frame {
+                let ptr = frame.as_ptr();
+                assert_eq!(ptr, session.data[if i == 0 { 8 } else { 0 }..].as_ptr());
+            }
+            expect(
+                &c,
+                6,
+                &[1, 0, 0, 0, 9, 16, i as u8, 0, 0, 0, 2, 192, 255, 255],
+            );
         }
     }
 

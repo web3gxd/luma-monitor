@@ -5,10 +5,14 @@ const EOI: &[u8] = &[0xff, 0xd9];
 /// The returned slice is valid only for the lifetime of the received packet.
 /// Give the declared image priority over EXIF thumbnails and trailing focus bytes.
 pub fn jpeg(packet: &[u8]) -> Option<&[u8]> {
+    jpeg_range(packet).map(|range| &packet[range])
+}
+
+pub(crate) fn jpeg_range(packet: &[u8]) -> Option<std::ops::Range<usize>> {
     if packet.len() >= 5 && packet.starts_with(SOI) && packet.ends_with(EOI) {
-        return Some(packet);
+        return Some(0..packet.len());
     }
-    let mut image = packet;
+    let mut offset = 0;
     if let Some(header) = packet.get(..8) {
         let start = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
         let size = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
@@ -20,14 +24,15 @@ pub fn jpeg(packet: &[u8]) -> Option<&[u8]> {
                 && let Some(declared) = data.get(..size)
                 && declared.ends_with(EOI)
             {
-                return Some(declared);
+                return Some(start..start + size);
             }
-            image = data;
+            offset = start;
         }
     }
+    let image = &packet[offset..];
     let start = image.windows(3).position(|w| w == SOI)?;
     let end = image.windows(2).rposition(|w| w == EOI)? + 2;
-    (end >= start + 5).then(|| &image[start..end])
+    (end >= start + 5).then_some(offset + start..offset + end)
 }
 
 #[cfg(test)]

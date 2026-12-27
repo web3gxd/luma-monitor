@@ -155,7 +155,7 @@ def power_test(adb, client, work, folder, mode, frames):
         print(
             json.dumps(
                 dict(
-                    profile=mode,
+                    profile=mode.split(":")[0],
                     cores=round((c1 - c0) / ticks / (t1 - t0), 4),
                     battery_begin_C=before,
                     battery_end_C=temperature(),
@@ -204,7 +204,12 @@ def run(args, work):
             adb("push", str(file), dest)
             adb("shell", "chmod", "500" if file.name == "luma-render" else "400", dest)
         if args.power:
-            power_test(adb, client, work, directory, args.power, args.iterations)
+            mode = args.power
+            if mode == "ptp":
+                from native_stream import fixture
+
+                mode = cleanup.enter_context(fixture(work, args.iterations, adb))
+            power_test(adb, client, work, directory, mode, args.iterations)
         elif args.gpu:
             result = directory + "/graded.rgba"
             cleanup.callback(adb, "shell", "rm", "-f", result)
@@ -252,7 +257,7 @@ if __name__ == "__main__":
     parser.add_argument("--iterations", type=int, default=48)
     parser.add_argument(
         "--power",
-        choices=("clean", "peak", "wave", "copy"),
+        choices=("clean", "peak", "wave", "copy", "ptp"),
         help="Measure the offscreen pipeline at 30 fps. Use 300 to 1020 frames.",
     )
     parser.add_argument(
