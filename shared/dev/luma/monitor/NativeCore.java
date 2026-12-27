@@ -1,8 +1,6 @@
 package dev.luma.monitor;
 
-import java.io.File;
 import java.io.IOException;
-import java.net.URISyntaxException;
 
 /** An optional local module. A missing or mismatched library leaves 0.5 paths available. */
 final class NativeCore {
@@ -11,15 +9,11 @@ final class NativeCore {
     private static boolean load() {
         if (Boolean.getBoolean("luma.disableNative")) return false;
         try {
-            if ("Dalvik".equals(System.getProperty("java.vm.name"))) {
-                System.loadLibrary("luma_core");
-            } else {
-                File source = new File(NativeCore.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-                if (source.isDirectory()) System.loadLibrary("luma_core");
-                else System.load(new File(source.getParentFile(), "luma_core.dll").getAbsolutePath());
-            }
+            // Android resolves its packaged ABI. The Windows launcher restricts
+            // java.library.path to the application directory beside monitor.jar.
+            System.loadLibrary("luma_core");
             return version() == 1;
-        } catch (LinkageError | URISyntaxException | RuntimeException unavailable) {
+        } catch (LinkageError | RuntimeException unavailable) {
             return false;
         }
     }
