@@ -2,11 +2,11 @@
 
 import argparse
 import os
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
+from struct import unpack_from
 from zipfile import ZipFile
-
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "LUMA Monitor"
@@ -31,6 +31,25 @@ def android_identity(apk, version, code):
     assert "application-debuggable" not in info
     assert "launchable-activity: name='dev.luma.monitor.MainActivity'" in info
     subprocess.run(["java", "-jar", tools / "lib/apksigner.jar", "verify", apk], check=True)
+    subprocess.run([tools / "zipalign.exe", "-c", "-P", "16", "4", apk], check=True)
+
+
+def check_arm64(image):
+    # zipalign checks the APK offset. The loader also needs page-compatible ELF segments.
+    assert image[:6] == b"\x7fELF\x02\x01" and unpack_from("<H", image, 18)[0] == 183
+    table = unpack_from("<Q", image, 32)[0]
+    size, count = unpack_from("<HH", image, 54)
+    assert size == 56 and table + size * count <= len(image)
+    loads = 0
+    for i in range(count):
+        kind, _, offset, address, _, length, _, align = unpack_from("<II6Q", image, table + size * i)
+        if kind == 1:
+            assert align >= 16384 and (address - offset) % 16384 == 0
+            assert offset + length <= len(image)
+            loads += 1
+    assert loads
+    for method in ("version", "open", "exchange", "close", "closed"):
+        assert f"Java_dev_luma_monitor_NativeCore_{method}\0".encode() in image, method
 
 
 def check(release, windows_only):
@@ -44,7 +63,13 @@ def check(release, windows_only):
         expected = {p.relative_to(release).as_posix(): p for p in app.rglob("*") if p.is_file()}
         members = [i.filename for i in portable.infolist() if not i.is_dir()]
         assert sorted(members) == sorted(expected), "Wrong ZIP layout or stale files"
-        for name in ("LUMA Monitor.exe", "app/monitor.jar", "app/lumawia.dll", "app/luma_core.dll", "runtime/bin/server/jvm.dll"):
+        for name in (
+            "LUMA Monitor.exe",
+            "app/monitor.jar",
+            "app/lumawia.dll",
+            "app/luma_core.dll",
+            "runtime/bin/server/jvm.dll",
+        ):
             assert f"{NAME}/{name}" in expected, name
         plugin = "LUMA Selection.lrplugin"
         for name in ("Info.lua", "Import.lua"):
@@ -63,7 +88,9 @@ def check(release, windows_only):
         with ZipFile(path) as apk:
             assert apk.testzip() is None
             assert [n for n in apk.namelist() if n.endswith(".so")] == ["lib/arm64-v8a/libluma_core.so"]
-            assert apk.read("lib/arm64-v8a/libluma_core.so")[:4] == b"\x7fELF"
+            lib = apk.getinfo("lib/arm64-v8a/libluma_core.so")
+            assert lib.compress_type == 0, "Extracting another copy on install wastes space"
+            check_arm64(apk.read(lib))
             assert not any(n in apk.namelist() for n in ("assets/studio.js", "assets/studio.css"))
             for file in (ROOT / "web").iterdir():
                 assert apk.read("assets/" + file.name) == file.read_bytes(), file

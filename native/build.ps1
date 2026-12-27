@@ -39,6 +39,8 @@ try {
         $env:CC_aarch64_linux_android = "$tools\aarch64-linux-android$api-clang.cmd"
         $env:AR_aarch64_linux_android = "$tools\llvm-ar.exe"
         $flags = "-C link-arg=--target=aarch64-linux-android$api -C link-arg=-Wl,-z,max-page-size=16384"
+        # Android 9 and 10 use the original Android tags for compact RELR relocations.
+        if (!$Gpu) { $flags += ' -C link-arg=-Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags' }
         $libs = & rustc.exe --print target-libdir --target $target
         if (!(Test-Path -Path "$libs\libstd-*.rlib")) {
             # Offline toolchain installations can keep the matching rust-std under build/.
