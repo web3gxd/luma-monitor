@@ -512,7 +512,8 @@ fn run(lab: &Lab, dir: &Path, n: u32, replay: Option<&str>) -> Result<()> {
     if let Some(mode) = replay {
         let scene = Scene::new(lab, 1024, 576, fs::read(dir.join("frame.rgba"))?, &rgb);
         if mode == "surface" {
-            return presentation::check(&scene, &peak);
+            presentation::check(&scene, &peak)?;
+            return presentation::check_player(&scene, &rgb, &mut fs::read(dir.join("frame.jpg"))?);
         }
         let options = if matches!(mode, "clean" | "sync-clean" | "queued-clean") {
             &grade

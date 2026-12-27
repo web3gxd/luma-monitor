@@ -173,3 +173,50 @@ pub fn check(scene: &Scene<'_>, settings: &Settings) -> Result<()> {
     println!("PASS {verified} presented frames, resize, suspend, rebind, orientation and RGB");
     Ok(())
 }
+/// Test the public decoder-to-window API independently of the CLI profiler.
+pub fn check_player(scene: &Scene<'_>, rgb: &[u8], jpeg: &mut [u8]) -> Result<()> {
+    use luma_render::player::{Player, Status};
+    let lab = scene.lab;
+    let size = [1024, 576];
+    if Player::new(&lab.device, &lab.queue, size, &[], None).is_ok()
+        || Player::new(&lab.device, &lab.queue, [641, 480], rgb, None).is_ok()
+    {
+        return Err("unsupported player parameters accepted".into());
+    }
+    let mut player = Player::new(&lab.device, &lab.queue, size, rgb, None)?;
+    for destination in [size, [576, 1024], [2424, 1080], size] {
+        let [w, h] = destination;
+        let sink = Sink::new(w, h)?;
+        let mut output = player.bind(
+            sink.surface(&lab.instance)?,
+            &lab.adapter,
+            destination,
+            cfg!(target_os = "android"),
+        )?;
+        player.resize(&mut output, [0, h])?;
+        if player.present(&mut output, &mut [])? != Status::Suspended {
+            return Err("decoder ran on suspended output".into());
+        }
+        player.resize(&mut output, destination)?;
+        if player.present(&mut output, &mut [])? != Status::InvalidJpeg {
+            return Err("invalid JPEG presented".into());
+        }
+        for flip in [0, 1, 0] {
+            let settings = Settings {
+                profile: 3,
+                flip,
+                ..Default::default()
+            };
+            player.configure(&settings);
+            if player.present(&mut output, jpeg)? != Status::Presented {
+                return Err("player did not present a fresh JPEG".into());
+            }
+            if let Some(pixels) = sink.consume(true)? {
+                compare(scene, &scene.capture(&settings)?, &pixels, destination)?;
+            }
+            lab.wait()?;
+        }
+    }
+    println!("PASS native player JPEG, invalid input, suspend, 4 surfaces and 12 frames");
+    Ok(())
+}

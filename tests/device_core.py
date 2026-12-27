@@ -258,6 +258,7 @@ def run(args, work):
             report = adb("shell", "timeout", "-k", "3", "60", directory + "/luma-render", "vulkan", directory, "0", "surface")
             print(report)
             assert "PASS 10 presented frames" in report and report.count("sample=consumer") == 10
+            assert "PASS native player JPEG" in report
         elif args.gpu:
             result = directory + "/graded.rgba"
             cleanup.callback(adb, "shell", "rm", "-f", result)

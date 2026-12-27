@@ -7,6 +7,8 @@ pub mod cube;
 #[cfg(any(windows, target_os = "android"))]
 pub mod live;
 pub mod output;
+#[cfg(any(windows, target_os = "android"))]
+pub mod player;
 pub mod reference;
 pub mod scopes;
 

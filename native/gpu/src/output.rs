@@ -101,6 +101,10 @@ impl<'w> Output<'w> {
         }
     }
 
+    pub fn active(&self) -> bool {
+        self.viewport.is_some()
+    }
+
     pub fn is_direct(&self) -> bool {
         self.viewport.is_some() && self.fit.is_none()
     }
