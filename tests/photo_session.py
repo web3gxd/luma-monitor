@@ -91,7 +91,7 @@ def shoot(page, url, host, shots):
         page.click("#pTake")
         expect(page.locator("#pCaption")).to_contain_text(name(i) + ".JPG", timeout=15000)
         shown = time.monotonic() - start
-        page.wait_for_function("window.lumaReady !== null", timeout=2500)
+        until(page, "window.lumaReady !== null")
         ready.append(page.evaluate("window.lumaReady"))
         expect(page.locator("#pPick")).to_be_enabled(timeout=10000)
         expect(page.locator("#pCaption")).to_contain_text("ARW + JPEG")

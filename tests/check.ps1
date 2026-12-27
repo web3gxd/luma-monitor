@@ -35,6 +35,8 @@ try {
         }
         & python -B tests/photo_session.py --bind $Bind --shots 4 --raw-mib 1
         if ($LASTEXITCODE) { throw 'Photo session failed' }
+        & python -B tests/filmstrip.py --steps 12 --interval 35
+        if ($LASTEXITCODE) { throw 'Rapid photo review failed' }
     } else {
         Write-Host 'Skipped desktop/photo integration. Supply -Bind to exercise PTP/IP.'
     }

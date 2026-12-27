@@ -94,6 +94,100 @@ def check_entry(page):
     print("PASS single photo panel, retry after load error and previous video fullscreen state")
 
 
+def check_idle_folder(page):
+    # Simulate minimize/restore without changing the state of a real desktop.
+    page.evaluate("""() => {
+        const original=window.fetch;
+        const test=window.idleFolder={
+            calls:0, pulls:0,
+            hide(value){
+                Object.defineProperty(document,'hidden',{value,configurable:true});
+                document.dispatchEvent(new Event('visibilitychange'));
+            },
+            restore(){
+                delete document.hidden;
+                window.fetch=original;
+            }
+        };
+        window.fetch=function(url,...args){
+            if(String(url).includes('/photos?list:'))test.calls++;
+            if(String(url).includes('/photos?pull:'))test.pulls++;
+            return original.call(this,url,...args);
+        };
+        test.hide(true);
+    }""")
+    page.wait_for_timeout(1750)
+    count=page.evaluate("idleFolder.calls")
+    assert count == 0, f"{count} folder polls while minimized"
+    # A connection completing while minimized must wake up tethered import.
+    page.evaluate("""() => {
+        connected(true);
+        displayStatus({online:true,battery:80,settings:{},rec:0,dest:17,photos:10});
+    }""")
+    page.wait_for_function("idleFolder.pulls>=2", timeout=3500)
+    page.evaluate("connected(false);idleFolder.calls=0;idleFolder.hide(false)")
+    page.wait_for_function("idleFolder.calls>0", timeout=2500)
+    page.evaluate("idleFolder.restore()")
+    print("PASS minimized offline folder stands idle and refreshes on restore")
+
+
+def check_held_keys(page, caption, thumbs):
+    # Hold a full-size decode open and issue key repeats faster than a 24 MP file can load.
+    page.wait_for_function("[...document.querySelectorAll('.roll img')].every(i=>i.complete&&i.naturalWidth)")
+    page.keyboard.press("Tab")
+    start = len(thumbs)
+    page.evaluate("""() => {
+        const original=Image.prototype.decode;
+        const test=window.held={decodes:0,restore:()=>{Image.prototype.decode=original;}};
+        Image.prototype.decode=async function(){
+            if(++test.decodes===1)await new Promise(r=>test.finish=r);
+            await original.call(this);
+            test.finished=true;
+        };
+        test.move=(code,n)=>{
+            for(let i=0;i<n;i++)document.body.dispatchEvent(
+                new KeyboardEvent('keydown',{code,bubbles:true,cancelable:true,repeat:true}));
+        };
+    }""")
+    page.keyboard.press("ArrowLeft")
+    page.wait_for_function("!!held.finish")
+    # 22 -> 21 (pending decode) -> 4 -> 8. Ignore an edit before the new image settles.
+    page.evaluate("held.move('ArrowLeft',17);held.move('ArrowRight',4)")
+    page.keyboard.press("x")
+    expect(page.locator("#pApply")).to_be_disabled()
+    page.evaluate("held.finish()")
+    expect(caption).to_contain_text("DSC00008.JPG")
+    assert page.evaluate("held.decodes") == 2
+    assert len(thumbs) == start, "Hidden filmstrip requested new thumbnails"
+    page.keyboard.press("Tab")
+    expect(page.locator(".roll button.active")).to_have_attribute("title", "DSC00008.JPG")
+    # Keep the decodes serialized when the user taps different keys.
+    page.evaluate("held.decodes=0;delete held.finish")
+    page.keyboard.press("ArrowRight")
+    page.wait_for_function("!!held.finish")
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowLeft")
+    page.evaluate("held.finish()")
+    expect(caption).to_contain_text("DSC00010.JPG")
+    assert page.evaluate("held.decodes") == 2
+    # Keep the selected five-star shot when filtering during a slow decode.
+    page.evaluate("held.decodes=0;delete held.finish")
+    page.keyboard.press("ArrowRight")
+    page.wait_for_function("!!held.finish")
+    page.select_option("#pFilter", "best")
+    page.evaluate("held.finished=false;held.finish()")
+    page.wait_for_function("held.finished")
+    expect(page.locator("#pIndex")).to_have_text("1 / 1")
+    expect(caption).to_contain_text("DSC00010.JPG")
+    page.select_option("#pFilter", "all")
+    page.evaluate("held.restore()")
+    page.keyboard.press("l")
+    page.keyboard.press("ArrowLeft")
+    expect(caption).to_contain_text("DSC00022.JPG")
+    print("PASS held key reversal, superseded decodes, no hidden thumbnails or misplaced edits")
+
+
 def check(page):
     shots = [dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=i != 1) for i in range(1, 5)]
     errors = []
@@ -269,10 +363,12 @@ def check(page):
     expect(page.locator("#studio")).to_be_hidden()
     page.wait_for_function("urls.size===0")
 
-    shots.extend(dict(id=i, name=f"DSC{i:05}.JPG", rating=0, pick=0, raw=True) for i in range(5, 23))
+    shots.extend(dict(id=i, name=f"DSC{i:05}.JPG", rating=5 if i==10 else 0, pick=0, raw=True) for i in range(5, 23))
     page.click("#photoMode")
     expect(caption).to_contain_text("DSC00022.JPG")
     check_settings(page)
+    check_idle_folder(page)
+    check_held_keys(page, caption, thumbs)
     for i in range(21, 0, -1):
         page.keyboard.press("ArrowLeft")
         expect(caption).to_contain_text(f"DSC{i:05}.JPG")

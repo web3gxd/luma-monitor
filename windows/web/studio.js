@@ -75,7 +75,7 @@ document.body.append(panel);
 icons.flag='M5 22V3h8l2 3h6v10h-8l-2-3H5';
 panel.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon));
 const roll=panel.querySelector('.roll'),mask=$('pMask');
-let img=$('pImage'),opening=null,maskLimit=null,scopeMode=null;
+let img=$('pImage'),opening=null,decoding=null,maskLimit=null,scopeMode=null;
 let items=[],folder='',rev=0,selected=null,run=0,tick,holdTimer,lastPlot=0,unreadStars=false;
 let scale=1,tx=0,ty=0,dragging=null,changing=false,saving=false,fetching=null,clean=false;
 let errorTimer, objectUrl, review=false, videoFull=false, pausedVideo=false, writeBlocked=false, folderReady=false;
@@ -130,6 +130,7 @@ function caption(){
     pressed('pLive',!review);
 }
 function controls(){
+    if(!tick&&!fetching&&document.hidden&&(online||writeBlocked))schedule(0);
     $('pSony').textContent=online?'ZV-E10 · '+(source==='usb'?'USB':'Wi-Fi'):'Подключить Sony';
     $('pCam').hidden=!online;
     $('pTake').disabled=!online||status?.dest!==17||status?.photos<=0||!folder||!folderReady||status?.rec===1||changing||writeBlocked;
@@ -155,7 +156,7 @@ function renderRoll(){
     $('pPrev').disabled=!list.length||pos===0;
     const n=online&&innerWidth<1400?5:7;
     const start=Math.max(0,Math.min(list.length-n,(pos<0?list.length:pos)-Math.floor(n/2)));
-    const visible=list.slice(start,start+n);
+    const visible=clean?[]:list.slice(start,start+n);
     for(const button of [...roll.children])if(!visible.some(i=>i.id===button.photoId))button.remove();
     let slot=0;
     for(const item of visible){
@@ -205,16 +206,20 @@ function renderRoll(){
     $('pApply').textContent=edits.size?'Записать XMP · '+edits.size:'XMP';
     caption();
 }
-function move(step){
-    const target=opening?.id??(review?selected:null);
+function move(step,repeat=false){
+    const target=opening?.pending??opening?.id??(review?selected:null);
     const list=filtered(),index=list.findIndex(i=>i.id===target);
     const shot=list[index<0?(step<0?list.length-1:0):index+step];
-    if(shot)openShot(shot);
+    if(!shot)return;
+    // Keep showing completed photos while a key is held. Skip the intermediate
+    // requests but keep the exact final position, even on a direction change.
+    if(repeat&&opening&&!opening.automatic)opening.pending=shot.id;
+    else openShot(shot);
 }
 async function edit(changes){
     const shot=current();
     if(!review||!shot||saving||opening||changing)return;
-    if(!shot.raw)return showError('Для записи XMP нужна пара ARW + JPEG');
+    if(!shot.raw)return showError('Для записи XMP нужен файл ARW');
     if(shot.rating<0)return showError('Этот XMP содержит несовместимые метки. Исходный файл защищён');
     stopTimer();
     const m=mark(shot);
@@ -245,7 +250,7 @@ async function saveMarks(only){
             if(only!==undefined&&id!==only)continue;
             try{
                 const shot=items.find(i=>i.id===id);
-                if(!shot?.raw||shot.rating<0)throw Error('Пара ARW + JPEG недоступна');
+                if(!shot?.raw||shot.rating<0)throw Error('Файл ARW недоступен');
                 const r=await command(['rate',id,m.rating,m.pick,shot.rating,shot.pick].join(':'));
                 if(!r.ok)throw Error('Папка недоступна');
                 Object.assign(shot,m);
@@ -282,16 +287,23 @@ async function openShot(shot,automatic=false){
     const {signal}=controller;
     opening={id:shot.id,controller,automatic};
     stopTimer();
-    let url;
+    let url,next;
     try{
+        // Aborting fetch cannot cancel an ongoing 24 MP decode. Only the
+        // latest selection may start another one when this decoder is free.
+        if(decoding)await decoding;
+        if(signal.aborted)return;
         url=await image('image:'+shot.id,signal,shot);
         if(signal.aborted)return;
-        const next=new Image();next.src=url;
-        try{await next.decode();}catch{throw Error('JPEG ещё не готов или повреждён');}
+        next=new Image();next.src=url;
+        decoding=next.decode().then(()=>true,()=>false);
+        const ready=await decoding;
+        decoding=null;
         if(signal.aborted||!studio||!items.some(i=>i.id===shot.id&&i.name===shot.name))return;
+        if(!ready)throw Error('JPEG ещё не готов или повреждён');
         const keep=review&&prefs.pKeep;
         next.id=img.id;next.alt='';
-        img.replaceWith(next);img=next;
+        img.replaceWith(next);img.removeAttribute('src');img=next;
         // The two fixed-size overlays are reusable until the still or their settings change.
         maskLimit=scopeMode=null;
         if(objectUrl)URL.revokeObjectURL(objectUrl);
@@ -299,13 +311,26 @@ async function openShot(shot,automatic=false){
         pauseLive();
         $('pPhoto').hidden=false;
         if(!keep){scale=1;tx=ty=0;}
-        position();renderRoll();redraw();
+        position();renderRoll();
+        // Expensive full-image overlays only belong to the settled frame.
+        // Never show a previous mask or histogram on a new photograph.
+        if(opening.pending&&opening.pending!==shot.id){
+            mask.hidden=true;$('pScopes').hidden=true;
+        }else redraw();
         if(automatic)autoReturn();
     }catch(e){
-        if(!signal.aborted){showError(e.message);renderRoll();}
+        if(!signal.aborted){showError(e.message);renderRoll();if(review)redraw();}
     }finally{
-        if(url)URL.revokeObjectURL(url);
-        if(opening?.controller===controller)opening=null;
+        if(url){next?.removeAttribute('src');URL.revokeObjectURL(url);}
+        if(opening?.controller===controller){
+            const pending=opening.pending;
+            opening=null;
+            if(pending&&pending!==shot.id){
+                const target=filtered().find(i=>i.id===pending);
+                if(target)openShot(target);
+                else if(review)redraw();
+            }
+        }
     }
 }
 function fit(){return Math.min(innerWidth/img.naturalWidth,innerHeight/img.naturalHeight);}
@@ -346,6 +371,11 @@ action('pMinus',()=>zoomAt(scale/1.35));action('pPlus',()=>zoomAt(scale*1.35));
 action('pNext',()=>move(1));action('pPrev',()=>move(-1));
 action('pLive',live);
 $('pFilter').onchange=()=>{
+    // A held arrow belongs to the previous list, even if its decode finishes later.
+    if(opening&&!opening.automatic){
+        opening.controller.abort();opening=null;
+        if(review)redraw();
+    }
     renderRoll();$('pFilter').blur();
     if(unreadStars&&$('pFilter').value==='best')schedule(0);
     const list=filtered();
@@ -409,6 +439,7 @@ for(const id of fields){
 }
 function toggleClean(){
     clean=!clean;panel.classList.toggle('pClean',clean);$('pHelp').hidden=true;
+    if(!clean)renderRoll();
     redraw();
 }
 action('pClean',toggleClean);
@@ -427,8 +458,13 @@ action('pTake',async()=>{
 });
 function schedule(delay){
     clearTimeout(tick);
-    if(studio&&folder)tick=setTimeout(()=>sync(),delay);
+    // Keep tethered imports and retries alive while a local review is minimized.
+    const idle=document.hidden&&!online&&!writeBlocked;
+    tick=studio&&folder&&!idle?setTimeout(()=>sync(),delay):null;
 }
+document.addEventListener('visibilitychange',()=>{
+    if(studio&&folder&&(!document.hidden||(!online&&!writeBlocked)))schedule(0);
+});
 async function sync(choose=false){
     if(!studio||changing||saving||fetching){schedule(200);return;}
     const session=run;
@@ -566,7 +602,7 @@ document.addEventListener('keydown',e=>{
         return;
     }
     if(e.code==='ArrowLeft'||e.code==='ArrowRight'){
-        e.preventDefault();move(e.code==='ArrowLeft'?-1:1);return;
+        e.preventDefault();move(e.code==='ArrowLeft'?-1:1,e.repeat);return;
     }
     if(e.repeat||e.altKey)return;
     const id={KeyP:'pPick',KeyX:'pReject',KeyU:'pReset',KeyH:'pPlot',KeyB:'pClip',KeyL:'pLive',KeyF:'pFull',Space:'pTake',Numpad0:'pFit'}[e.code];
