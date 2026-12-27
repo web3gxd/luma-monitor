@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([switch]$WindowsOnly, [switch]$Gpu, [switch]$Test)
+param([switch]$WindowsOnly, [switch]$Gpu, [switch]$Test, [switch]$SurfaceProbe)
+if ($SurfaceProbe -and (!$Gpu -or $WindowsOnly)) { throw 'Use -SurfaceProbe with -Gpu on an Android build' }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'aarch64-linux-android'
@@ -34,7 +35,7 @@ try {
         $tools = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
         if (!(Test-Path -LiteralPath "$tools\clang.exe")) { throw 'Set ANDROID_NDK_ROOT or install NDK 25.2.9519653' }
         $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$tools\clang.exe"
-        # Only the offscreen decoder probe needs AImageDecoder (API 30).
+        # Only the separate GPU probes need AImageDecoder (API 30).
         $api = if ($Gpu) { 30 } else { 28 }
         $env:CC_aarch64_linux_android = "$tools\aarch64-linux-android$api-clang.cmd"
         $env:AR_aarch64_linux_android = "$tools\llvm-ar.exe"
@@ -53,6 +54,9 @@ try {
         }
         $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = $flags
         Invoke-MonitorCargo build --release --target $target
+        if ($SurfaceProbe) {
+            Invoke-MonitorCargo build --release --target $target --example android_surface --features surface-bridge
+        }
         if (!$Gpu) {
             $abi = New-Item -ItemType Directory -Force -Path "$build\jniLibs\arm64-v8a"
             Copy-Item -LiteralPath "$PSScriptRoot\target\$target\release\libluma_core.so" -Destination $abi

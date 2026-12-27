@@ -16,28 +16,11 @@ SDK = Path(os.environ["ANDROID_HOME"])
 ABI = "aarch64-linux-android"
 
 
-def build(work, source, apk, packaged=False):
+def compile_dex(work, sources, tests, packaged=False):
     tools = SDK / "build-tools/35.0.0"
     android = SDK / "platforms/android-35/android.jar"
     classes = work / "classes"
     classes.mkdir()
-    tests = [
-        "tests/dev/luma/monitor/WifiTest.java",
-        "android/tests/WifiPreviewTest.java",
-        "android/tests/PacketBenchmark.java",
-        "tests/fixtures/PixelCoreBench.java",
-    ]
-    # Compile a photo probe against the API of the selected checkout. Early packet
-    # benchmarks predate that probe and only exercise preview transport.
-    photo = source / "windows/tests/PhotoTransferBenchmark.java"
-    if photo.is_file():
-        tests.append(str(photo.resolve()))
-    sources = sorted((source / "shared").rglob("*.java"))
-    if packaged:
-        # Use the release DEX including R8 optimisation. Package ONLY the probe,
-        # so a missing or renamed application class cannot fall back to our own.
-        sources = [source / "shared/dev/luma/monitor/NativeCore.java"]
-        tests = ["tests/fixtures/PackagedCore.java"]
     subprocess.run(
         [
             "javac",
@@ -74,6 +57,28 @@ def build(work, source, apk, packaged=False):
         ],
         check=True,
     )
+    return jar
+
+
+def build(work, source, apk, packaged=False):
+    tests = [
+        "tests/dev/luma/monitor/WifiTest.java",
+        "android/tests/WifiPreviewTest.java",
+        "android/tests/PacketBenchmark.java",
+        "tests/fixtures/PixelCoreBench.java",
+    ]
+    # Compile a photo probe against the API of the selected checkout. Early packet
+    # benchmarks predate that probe and only exercise preview transport.
+    photo = source / "windows/tests/PhotoTransferBenchmark.java"
+    if photo.is_file():
+        tests.append(str(photo.resolve()))
+    sources = sorted((source / "shared").rglob("*.java"))
+    if packaged:
+        # Use the release DEX including R8 optimisation. Package ONLY the probe,
+        # so a missing or renamed application class cannot fall back to our own.
+        sources = [source / "shared/dev/luma/monitor/NativeCore.java"]
+        tests = ["tests/fixtures/PackagedCore.java"]
+    jar = compile_dex(work, sources, tests, packaged)
     if packaged:
         import shutil
 
@@ -216,7 +221,15 @@ def run(args, work):
         raise RuntimeError("Expected an ARM64 Android device")
     if int(adb("shell", "getprop ro.build.version.sdk")) < 34:
         raise RuntimeError("The test DEX uses Android 14 APIs")
-    if args.gpu:
+    if args.display:
+        native_frames.prepare(work)
+        bridge = ROOT / "native/gpu/target" / ABI / "release/examples/libandroid_surface.so"
+        if not bridge.is_file():
+            raise FileNotFoundError("Run native/build.ps1 -Gpu -SurfaceProbe first")
+        jar = compile_dex(work, ["native/gpu/examples/android/NativeDisplay.java"],
+                          ["tests/fixtures/DisplayTest.java"])
+        files = [jar, bridge, work / "resolve.rgb", work / "frame.jpg", work / "frame.rgba"]
+    elif args.gpu:
         native_frames.prepare(work)
         executable = ROOT / "native/gpu/target" / ABI / "release/luma-render"
         files = [
@@ -237,7 +250,15 @@ def run(args, work):
             cleanup.callback(adb, "shell", "rm", "-f", dest)
             adb("push", str(file), dest)
             adb("shell", "chmod", "500" if file.name == "luma-render" else "400", dest)
-        if args.packaged:
+        if args.display:
+            report = adb(
+                "shell", f"CLASSPATH={directory}/core.jar",
+                "timeout", "-k", "3", "80", "app_process", f"-Djava.library.path={directory}",
+                "/system/bin", "dev.luma.monitor.DisplayTest", directory,
+            )
+            print(report)
+            assert "PASS Java Surface" in report
+        elif args.packaged:
             apk = directory + "/monitor.apk"
             report = adb(
                 "shell", f"CLASSPATH={directory}/core.jar:{apk}",
@@ -317,6 +338,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--surface", action="store_true", help="Verify actual RGBA output through a private NDK BufferQueue"
     )
+    parser.add_argument(
+        "--display", action="store_true", help="Exercise the separate Vulkan bridge with Android Surface objects"
+    )
     parser.add_argument("--iterations", type=int, default=48)
     cadence = parser.add_mutually_exclusive_group()
     cadence.add_argument("--queued", action="store_true", help="Use two nonblocking live uploads during --power")
@@ -334,6 +358,8 @@ if __name__ == "__main__":
         help="Local Resolve export to compare against the device results",
     )
     options = parser.parse_args()
+    if options.display and (options.gpu or options.apk or options.check or options.surface or options.power):
+        parser.error("--display runs separately from the APK and the standalone native probe")
     if options.packaged and (not options.apk or options.gpu or options.check):
         parser.error("--packaged requires a local --apk without --gpu or --check")
     if options.surface and (not options.gpu or options.power or options.check):
