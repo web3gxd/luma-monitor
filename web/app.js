@@ -107,7 +107,7 @@ function notify(msg) {
 function modal(id,title) {
     dialog.querySelector('h2').textContent=title;
     dialog.querySelectorAll('section').forEach(el=>el.hidden=el.id!==id);
-    if(!dialog.open) dialog.showModal();
+    if(!dialog.open){dialog.showModal();syncPreviewRate();}
     dialog.scrollTop=0;
 }
 function tab(id) {
@@ -123,7 +123,7 @@ dialog.onclick=e=>{
     const r=dialog.getBoundingClientRect();
     if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();
 };
-dialog.onclose=()=>{videoRequest=null;$('toast').hidden=true;};
+dialog.onclose=()=>{videoRequest=null;$('toast').hidden=true;syncPreviewRate();};
 function action(id,fn) {
     $(id).onclick=async()=>{try{await fn();}catch(e){notify(e.message);}};
 }
@@ -173,7 +173,7 @@ const effect=makeCanvas(1,1).getContext('2d',{willReadFrequently:true});
 const guide=$('guides').getContext('2d');
 const view=$('view'), stage=$('stage');
 let source='demo', version=0, frameTime=0, lastMeter=-1e4, lastInspect=0, fps=0, frames=0, fpsTime=0;
-let pollTimer, polling, signalTimer, waitingSince=0, sleeping=false;
+let pollTimer, polling, signalTimer, waitingSince=0, sleeping=false, liveEpoch=0, rateHint=false;
 let opt={}, lut=null, reference=null, compare=null, divide=.5, inspector=false;
 let zoom=1, cx=.5, cy=.5, pointer=[.5,.5], drag=null, frozen=false, afPoint=null;
 let online=false, pending=null, status=null, locked=false, mediaUrl, recorder=null, working=false;
@@ -234,6 +234,7 @@ function refreshOptions(commit=true) {
     $('look').textContent='709 MATRIX · ЦЕЛЬ +0.3 EV';
     $('processing').textContent=(gpu?'GPU':'CPU')+' / '+(opt.log?'S-LOG2':'ВХОД')+(opt.lut?' + LUT':'');
     budget=presets[opt.performance];
+    syncPreviewRate();
     $('power').textContent=$('performance').selectedOptions[0].textContent;
     $('budget').textContent='До '+budget.fps+' кадров/с · графики '+1000/budget.meter+' Гц. Пикинг на каждом кадре. При скрытии графиков расчёт выключен.';
     $('safeValue').textContent=opt.safeSize+'%';
@@ -488,6 +489,16 @@ function guides() {
         c.beginPath();c.arc(pointer[0]*w,pointer[1]*h,9*devicePixelRatio,0,Math.PI*2);c.strokeStyle='white';c.stroke();
     }
 }
+// Request an even 30 Hz cadence only for a Sony feed that actually keeps up.
+function syncPreviewRate(){
+    if(!android)return;
+    const on=online&&budget.fps===30&&fps>=29&&!frozen&&!sleeping&&!dialog.open&&
+        !waitingSince&&$('warning').hidden;
+    if(on!==rateHint){
+        Android.previewRate?.(on);
+        rateHint=on;
+    }
+}
 function feed(image,w,h) {
     if(frozen || !w || !h)return;
     const start=sampleRun?performance.now():0;
@@ -500,6 +511,7 @@ function feed(image,w,h) {
     frameTime=performance.now(); frames++;
     if(frameTime-fpsTime>=1000) {
         fps=Math.round(frames*1000/(frameTime-fpsTime));frames=0;fpsTime=frameTime;
+        syncPreviewRate();
     }
     if(changed||frames===0&&!mobile)$('pixels').textContent=w+'×'+h+(['demo','image'].includes(source)||!fps?'':'  '+fps+' fps');
     if(waitingSince||!$('warning').hidden){
@@ -578,7 +590,7 @@ action('inspect',()=>{inspector=!inspector;pressed('inspect',inspector);guides()
 action('freeze',()=>{
     drag=afPoint=null;
     frozen=!frozen;pressed('freeze',frozen);
-    if(frozen)repaint(true);
+    if(frozen){syncPreviewRate();repaint(true);}
     if(!frozen&&online)resumeLive();
     else {sourceBadge();localControls();}
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));
@@ -896,6 +908,7 @@ function hint(text,label='НЕТ СИГНАЛА') {
     $('badge').textContent=label;
     $('warning').textContent=text;
     $('warning').hidden=false;
+    syncPreviewRate();
     stopLocal();localControls();studio?.update();
 }
 function stopMedia() {
@@ -920,7 +933,12 @@ function stopLocal() {
 }
 function connected(state) {
     online=state;
-    if(!state)studio?.update();
+    if(!state){
+        if(frozen){frozen=false;pressed('freeze',false);}
+        fps=frames=0;
+        studio?.update();
+    }
+    syncPreviewRate();
     if(mobile){
         $('still').removeAttribute('style');
         (state?document.querySelector('.tray'):$('right')).append($('still'));
@@ -994,6 +1012,7 @@ function resumeFrames(){
 // expose it as live input until a new frame has actually been decoded.
 function resumeLive(){
     if(!online||sleeping||frozen||studio?.review)return;
+    liveEpoch++;
     waitingSince=fpsTime=performance.now();
     frames=fps=0;
     sourceBadge();localControls();studio?.update();
@@ -1045,8 +1064,10 @@ async function stream(v) {
             continue;
         }
         try{
+            // A request can span an entire freeze or background/foreground cycle.
+            const epoch=liveEpoch;
             const data=await readLiveFrame(codec);
-            if(v!==version||sleeping||frozen||studio?.review)continue;
+            if(v!==version||epoch!==liveEpoch||sleeping||frozen||studio?.review)continue;
             if(!data){
                 const retry=opt.performance==='light'?24:12;
                 const wait=Math.min(250,retry<<Math.min(5,Math.max(0,empty++-2)));
@@ -1067,7 +1088,7 @@ async function stream(v) {
                     continue;
                 } finally {decoder?.close();}
             } else img=await createImageBitmap(data);
-            if(v===version&&!sleeping&&!frozen&&!studio?.review) {
+            if(v===version&&epoch===liveEpoch&&!sleeping&&!frozen&&!studio?.review) {
                 if(sampleRun && received){
                     sampleRun.transfer+=received-start;
                     sampleRun.decode+=performance.now()-received;
@@ -1368,6 +1389,7 @@ function visibility(){
     if(pause===sleeping)return;
     sleeping=pause;
     if(sleeping){
+        syncPreviewRate();
         drag=null;
         if(afPoint){afPoint=null;guides();}
         endMeasurement();meterVersion++;clearTimeout(pollTimer);clearTimeout(signalTimer);videoRequest=null;

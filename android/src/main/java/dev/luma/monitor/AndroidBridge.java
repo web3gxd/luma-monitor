@@ -33,6 +33,19 @@ final class AndroidBridge {
         resolver = activity.getContentResolver();
     }
 
+    @JavascriptInterface public void previewRate(boolean on) {
+        // On earlier releases only the panel's physical refresh rates are valid.
+        if (Build.VERSION.SDK_INT < 34) return;
+        activity.runOnUiThread(() -> {
+            if (activity.isDestroyed()) return;
+            WindowManager.LayoutParams params = activity.getWindow().getAttributes();
+            float rate = on ? 30f : 0f;
+            if (params.preferredRefreshRate == rate) return;
+            params.preferredRefreshRate = rate;
+            activity.getWindow().setAttributes(params);
+        });
+    }
+
     @JavascriptInterface public void bright(boolean on) {
         activity.runOnUiThread(() -> {
             if (activity.isDestroyed()) return;

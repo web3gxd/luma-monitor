@@ -5,6 +5,26 @@ from web_smoke import static_site
 
 PROBE = r"""async () => {
     const report={};
+    const rates=[];
+    Android.previewRate=on=>rates.push(on);
+    const oldProfile=$('performance').value;
+    $('performance').value='high';refreshOptions(false);
+    fps=30;
+    connected(true);connected(false);
+    report.previewRate=rates.length===2&&rates[0]===true&&rates[1]===false||rates.slice();
+    rates.length=0;
+    fps=25;connected(true);
+    report.slowCamera=!rates.includes(true);
+    fps=30;connected(true);
+    $('phoneMenu').click();
+    report.menuRate=dialog.open&&rates.at(-1)===false;
+    dialog.close();
+    await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+    report.closeRate=rates.at(-1)===true;
+    $('performance').value='medium';refreshOptions(false);
+    report.mediumRate=rates.at(-1)===false;
+    connected(false);fps=0;
+    $('performance').value=oldProfile;refreshOptions(false);
     $('phoneMenu').click();
     report.backMenu=dialog.open&&handleBack()&&!dialog.open;
     setLock(true);
@@ -76,8 +96,10 @@ PROBE = r"""async () => {
     report.recovered=$('badge').textContent.includes('LIVE')&&$('warning').hidden;
     $('freeze').click();
     report.backFrozen=frozen&&handleBack()&&!frozen&&online;
+    feed(input,200,100);$('freeze').click();
     request=async()=>{throw Error('offline')};
     await poll(version);
+    report.backAfterLoss=!frozen&&!handleBack();
     report.lost=!online&&!$('badge').textContent.includes('LIVE')&&$('rec').hidden;
     await changeSource('uvc');
     feed(input,200,100);
@@ -186,6 +208,34 @@ RESUME = r"""async () => {
         report[mode+'Resume']=$('badge').textContent.includes('LIVE')&&$('warning').hidden&&
             !$('still').disabled&&!$('local').disabled&&canFocus();
         version++;release(null);await running;
+        clearTimeout(pollTimer);clearTimeout(signalTimer);
+    }
+    for(const mode of ['freeze','background'])for(const stage of ['read','decode']) {
+        source='usb';resetView();online=true;
+        feed(frame,200,100);
+        let release,hit,closed=false,requests=0;
+        const blocked=new Promise(r=>hit=r);
+        const block=()=>new Promise(r=>{release=r;hit();});
+        const data=new Uint8Array([0]);
+        readLiveFrame=async()=>{
+            if(++requests===2){version++;return null;}
+            if(stage==='read')await block();
+            return data;
+        };
+        window.ImageDecoder=class {
+            async decode(){
+                if(stage==='decode')await block();
+                frame.close=()=>closed=true;
+                return {image:frame};
+            }
+            close(){}
+        };
+        const running=stream(version);await blocked;
+        if(mode==='freeze'){$('freeze').click();$('freeze').click();}
+        else {show(true);show(false);}
+        release();await running;
+        report[mode+stage]=!!waitingSince&&!canFocus()&&$('still').disabled&&
+            !$('badge').textContent.includes('LIVE')&&(stage!=='decode'||closed);
         clearTimeout(pollTimer);clearTimeout(signalTimer);
     }
     return report;
