@@ -7,3 +7,4 @@ pub mod frame;
 pub mod ptpip;
 #[cfg(all(windows, feature = "host"))]
 mod thumbnail;
+pub mod usb;
