@@ -126,6 +126,21 @@ def check(page, url, ip, cycles):
     expect(page.locator("#warning")).to_be_hidden(timeout=3000)
     print(f"PASS silent socket marked stale in {age:.0f} ms, recovered before read timeout", flush=True)
 
+    # A reply arriving just after the socket deadline must not desynchronize transaction IDs.
+    camera.waiting.clear()
+    camera.resume.clear()
+    camera.silent = True
+    assert camera.waiting.wait(5)
+    try:
+        page.wait_for_timeout(5400)
+        expect(page.locator("#warning")).to_be_visible(timeout=500)
+        expect(page.locator("#badge")).not_to_contain_text("LIVE")
+    finally:
+        camera.resume.set()
+    expect(page.locator("#badge")).to_contain_text("LIVE", timeout=4500)
+    assert len(UnstableCamera.sessions) == 1 and not camera.shutters and not camera.moves
+    print("PASS late PTP response drained, same session and no control replay", flush=True)
+
     for cycle in range(cycles):
         if cycle == 0:
             page.click("#camera")

@@ -982,10 +982,11 @@ async function changeSource(mode) {
 }
 // A stalled PTP transaction can also block status. Check the last displayed
 // frame on a single independent deadline, without resetting a timer per frame.
+const staleAfter=4000;
 function watchSignal() {
     clearTimeout(signalTimer);
     if(!online||sleeping||frozen||studio?.review)return;
-    const remaining=4000-(performance.now()-(waitingSince||frameTime));
+    const remaining=staleAfter-(performance.now()-(waitingSince||frameTime));
     if(remaining>0)signalTimer=setTimeout(watchSignal,Math.ceil(remaining));
     else hint('Нет свежего кадра · Проверь режим Sony');
 }
@@ -1079,6 +1080,7 @@ async function stream(v) {
             const epoch=liveEpoch;
             const data=await readLiveFrame(codec);
             if(v!==version||epoch!==liveEpoch||sleeping||frozen||studio?.review)continue;
+            if(data&&performance.now()-start>=staleAfter)continue;
             if(!data){
                 const retry=opt.performance==='light'?24:12;
                 const wait=Math.min(250,retry<<Math.min(5,Math.max(0,empty++-2)));
@@ -1099,7 +1101,7 @@ async function stream(v) {
                     continue;
                 } finally {decoder?.close();}
             } else img=await createImageBitmap(data);
-            if(v===version&&epoch===liveEpoch&&!sleeping&&!frozen&&!studio?.review) {
+            if(v===version&&epoch===liveEpoch&&!sleeping&&!frozen&&!studio?.review&&performance.now()-start<staleAfter) {
                 if(sampleRun && received){
                     sampleRun.transfer+=received-start;
                     sampleRun.decode+=performance.now()-received;

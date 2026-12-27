@@ -210,7 +210,7 @@ RESUME = r"""async () => {
         version++;release(null);await running;
         clearTimeout(pollTimer);clearTimeout(signalTimer);
     }
-    for(const mode of ['freeze','background'])for(const stage of ['read','decode']) {
+    for(const mode of ['freeze','background','late'])for(const stage of ['read','decode']) {
         source='usb';resetView();online=true;
         feed(frame,200,100);
         let release,hit,closed=false,requests=0;
@@ -232,10 +232,16 @@ RESUME = r"""async () => {
         };
         const running=stream(version);await blocked;
         if(mode==='freeze'){$('freeze').click();$('freeze').click();}
-        else {show(true);show(false);}
+        else if(mode==='background'){show(true);show(false);}
+        else {
+            const now=performance.now.bind(performance);
+            performance.now=()=>now()+5000;
+            watchSignal();
+        }
         release();await running;
-        report[mode+stage]=!!waitingSince&&!canFocus()&&$('still').disabled&&
+        report[mode+stage]=(mode==='late'?!$('warning').hidden:!!waitingSince)&&!canFocus()&&$('still').disabled&&
             !$('badge').textContent.includes('LIVE')&&(stage!=='decode'||closed);
+        if(mode==='late')delete performance.now;
         clearTimeout(pollTimer);clearTimeout(signalTimer);
     }
     return report;
@@ -321,7 +327,7 @@ if __name__ == "__main__":
             page.wait_for_function("original.width>1")
             resumed = page.evaluate(RESUME)
             assert all(value is True for value in resumed.values()), resumed
-            print("PASS fresh frame required after freeze and background", flush=True)
+            print("PASS fresh frame required after freeze, background or delayed frame", flush=True)
             page.reload()
             page.wait_for_function("original.width>1")
             damaged = page.evaluate(DAMAGED)

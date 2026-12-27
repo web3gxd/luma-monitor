@@ -91,8 +91,16 @@ public final class WifiTest {
                 send(control, 9, bytes(12).putInt(3).putLong(JPEG.length));
                 send(control, 12, bytes(4 + JPEG.length).putInt(3).put(JPEG));
                 response(control, 3, 0x2001);
-                request(control, 1, 0x1003, 4);
-                response(control, 4, 0x2001);
+                request(control, 1, 0x9209, 4);
+                // Split a response inside its header. A retry of the command or the whole
+                // header would consume the wrong bytes and corrupt the next transaction.
+                byte[] ack = bytes(14).putInt(14).putInt(7).putShort((short) 0x2001).putInt(4).array();
+                control.getOutputStream().write(ack,0,3);
+                try { Thread.sleep(5400); }
+                catch (InterruptedException stopped) { throw new IOException(stopped); }
+                control.getOutputStream().write(ack,3,ack.length-3);
+                request(control, 1, 0x1003, 5);
+                response(control, 5, 0x2001);
                 check(control.getInputStream().read() == -1);
             }
         }
@@ -135,6 +143,7 @@ public final class WifiTest {
                 wifi.liveViewUrl("http://127.0.0.1:60152/other");
                 expectFrame(wifi);
                 expectFrame(wifi); // End of HTTP stream switches to PTP.
+                check(wifi.call(0x9209, null).length == 0);
                 wifi.call(0x1003, null);
             } finally {
                 simulation.get(5, TimeUnit.SECONDS);

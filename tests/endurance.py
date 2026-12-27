@@ -123,6 +123,8 @@ def run(page, url, args):
         runtime = time.monotonic() - start
         sample = page.evaluate("""() => ({
             ...soak, width:original.width,online,live:$('warning').hidden,
+            lastFrameAgeMs:Math.round(performance.now()-frameTime),
+            warning:$('warning').hidden?'':$('warning').textContent.slice(0,120),
             gpu:!!gpu,glError:gpu?.gl.getError(),curve:opt.curve,
             assists:opt.peak&&opt.log,profile:opt.performance
         })""")
@@ -170,7 +172,8 @@ def run(page, url, args):
             )
         print(json.dumps(sample), flush=True)
         assert not errors, errors
-        assert sample["live"] and sample["online"] and sample["gpu"] and not sample["glError"]
+        assert sample["live"] and sample["online"] and sample["gpu"] and not sample["glError"], (
+            sample["warning"], sample["lastFrameAgeMs"], sample["online"], sample["glError"])
         assert sample["curve"] == "resolve" and sample["assists"] and sample["profile"] == "medium"
         assert sample["frames"] > 0 and Camera.sessions == 1 and Camera.controls == 0
         if runtime > 2:

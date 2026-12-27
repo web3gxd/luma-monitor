@@ -2,6 +2,7 @@ package dev.luma.monitor;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.DatagramPacket;
@@ -32,12 +33,43 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
     private static final byte[] EMPTY = new byte[0];
     private final ByteBuffer header = bytes(32);
     private final String host;
+    private static final int TIMEOUT = 5000;
+    private final Replies replies;
     private final DataInputStream input;
     private int sequence;
     private volatile String preview;
     private volatile Preview reader;
     private final PreviewBuffer pool = new PreviewBuffer();
     private int received;
+
+    // A timeout in the middle of a PTP/IP packet must never leave part of the old
+    // transaction in front of the next one. Retry only the underlying socket read.
+    private final class Replies extends FilterInputStream {
+        boolean allowGrace;
+
+        Replies(InputStream in) { super(in); }
+
+        @Override public int read(byte[] b, int offset, int len) throws IOException {
+            try {
+                return in.read(b,offset,len);
+            } catch (SocketTimeoutException timeout) {
+                if (!allowGrace || timeout.bytesTransferred != 0) {
+                    command.close();
+                    throw timeout;
+                }
+                allowGrace = false;
+                command.setSoTimeout(2000);
+                try {
+                    return in.read(b,offset,len);
+                } catch (IOException lost) {
+                    command.close();
+                    throw lost;
+                } finally {
+                    if (!command.isClosed()) command.setSoTimeout(TIMEOUT);
+                }
+            }
+        }
+    }
 
     public Wifi(String ip) throws IOException {
         this(ip, PROCESS_ID);
@@ -92,14 +124,15 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
             command.connect(camera, 3500);
             command.setTcpNoDelay(true);
             command.setSoTimeout(60_000); // First pairing waits for confirmation on the camera.
-            input = new DataInputStream(new BufferedInputStream(command.getInputStream()));
+            replies = new Replies(command.getInputStream());
+            input = new DataInputStream(new BufferedInputStream(replies));
             byte[] name = "LUMA Monitor\0".getBytes(StandardCharsets.UTF_16LE);
             send(command, 1, bytes(20 + name.length).putLong(guid.getMostSignificantBits())
                     .putLong(guid.getLeastSignificantBits()).put(name).putInt(0x10000));
             ByteBuffer ack = packet(input, 4096);
             if (ack.getInt() != 2 || ack.remaining() < 4)
                 throw new IOException("Sony отклонила подключение. Открой PC Remote → Pairing и повтори");
-            command.setSoTimeout(5000);
+            command.setSoTimeout(TIMEOUT);
             events.connect(camera, 3500);
             events.setSoTimeout(5000);
             DataInputStream eventInput = new DataInputStream(events.getInputStream());
@@ -166,6 +199,8 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         if (params.length > 5 || (out != null && out.length > LIMIT)) throw new IOException("Параметры PTP/IP");
         int limit = photoBytes > 0 ? photoBytes : LIMIT;
         if (op == 0x1002 || op == 0x9210) sequence = 0;
+        // One short grace period for preview/status only, never re-send a camera operation.
+        replies.allowGrace = reader != null && (pooled || op == 0x9209);
         int tid = sequence++;
         ByteBuffer request = bytes(10 + params.length * 4).putInt(out == null ? 1 : 2).putShort((short) op).putInt(tid);
         for (int param : params) request.putInt(param);
