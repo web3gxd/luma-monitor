@@ -1,4 +1,4 @@
-//! Decode into the caller's tightly packed RGBA8 staging buffer on this thread.
+//! Decode into the caller's tight or aligned RGBA8 staging buffer on this thread.
 use super::Result;
 use std::{marker::PhantomData, ptr};
 use windows::Win32::{
@@ -59,11 +59,8 @@ impl Decoder {
         if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) || jpeg.len() > u32::MAX as usize {
             return Err("invalid JPEG input".into());
         }
-        let stride = width.checked_mul(4).ok_or("RGBA stride overflow")?;
+        let stride = super::stride(width, height, rgba.len())?;
         let size = stride.checked_mul(height).ok_or("RGBA size overflow")?;
-        if size == 0 || rgba.len() != size as usize {
-            return Err("expected tightly packed RGBA8 output".into());
-        }
         // SAFETY: the stream borrows jpeg. All stream consumers are local and drop
         // before it, including on error. CopyPixels completes within the output borrow.
         unsafe {

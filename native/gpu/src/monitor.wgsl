@@ -10,6 +10,7 @@ struct Settings {
     black: u32,
     flip: u32,
     crop: vec4u,
+    composite: vec4u,
 }
 
 @group(0) @binding(1) var lut: texture_3d<f32>;
@@ -73,17 +74,21 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // Explicit rounding keeps RGBA8 output identical to the compute histogram.
     // UNORM store conversion alone can round half codes differently on Intel Arc.
     let displayed = round(src * 255.0) / 255.0;
+    var matte = 1.0;
+    if s.composite.x > 0u {
+        matte = saturate((displayed.g - max(displayed.r,displayed.b) - f32(s.composite.x)/100.0)*12.0);
+    }
     if s.sensitivity == 0u && s.false_color == 0u && s.white > 100u &&
        s.black > 100u && s.zebra > 100u {
-        return vec4f(displayed, 1.0);
+        return vec4f(displayed, matte);
     }
     let y = luma(src);
     let code = u32(y + 0.5);
     if s.black <= 100u && code * 100u <= s.black * 255u {
-        return vec4f(vec3f(20, 79, 255) / 255.0, 1.0);
+        return vec4f(vec3f(20, 79, 255) / 255.0, matte);
     }
     if s.white <= 100u && code * 100u >= s.white * 255u {
-        return vec4f(vec3f(255, 18, 26) / 255.0, 1.0);
+        return vec4f(vec3f(255, 18, 26) / 255.0, matte);
     }
     if s.sensitivity != 0u {
         let last = size - vec2u(1);
@@ -93,16 +98,16 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             var tint = vec3f(86, 255, 86);
             if s.peak_color == 0u { tint = vec3f(255, 45, 46); }
             if s.peak_color == 2u { tint = vec3f(23, 216, 255); }
-            return vec4f(tint / 255.0, 1.0);
+            return vec4f(tint / 255.0, matte);
         }
     }
     // WebGL's fragment coordinates run from the bottom left.
     if s.zebra <= 100u && code * 100u >= s.zebra * 255u &&
        ((screen.x + size.y - screen.y) & 15u) < 7u {
-        return vec4f(0.06, 0.06, 0.06, 1.0);
+        return vec4f(0.06, 0.06, 0.06, matte);
     }
     if s.false_color != 0u {
-        return vec4f(palette(code) / 255.0, 1.0);
+        return vec4f(palette(code) / 255.0, matte);
     }
-    return vec4f(displayed, 1.0);
+    return vec4f(displayed, matte);
 }

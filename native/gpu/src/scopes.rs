@@ -10,6 +10,7 @@ pub const WORDS: usize = HIST_BINS + WIDTH * HEIGHT;
 pub struct Scopes {
     pipeline: wgpu::ComputePipeline,
     pixels: [wgpu::BindGroup; 2],
+    sampled: [wgpu::BindGroup; 2],
     histogram: [wgpu::BindGroup; 2],
     waveform: [wgpu::BindGroup; 2],
     bins: wgpu::Buffer,
@@ -40,11 +41,21 @@ impl Scopes {
             usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let [pixels,sampled,histogram,waveform]=Self::bindings(device,&pipeline,&bins,input,lut,sampler,settings);
+        let custom = imported.map(|r| r.bind(device, &pipeline.get_bind_group_layout(1)));
+        Self {
+            pipeline,
+            custom,
+            pixels,sampled,histogram,waveform,bins,
+        }
+    }
+
+    fn bindings(device:&wgpu::Device,pipeline:&wgpu::ComputePipeline,bins:&wgpu::Buffer,input:&crate::Input<'_>,lut:&wgpu::TextureView,sampler:&wgpu::Sampler,settings:&wgpu::Buffer)->[[wgpu::BindGroup;2];4]{
         let layout = pipeline.get_bind_group_layout(0);
         let bind = |words| {
             input.groups(|resource| {
                 let range = wgpu::BufferBinding {
-                    buffer: &bins,
+                    buffer: bins,
                     offset: 0,
                     size: wgpu::BufferSize::new((words * 4) as u64),
                 };
@@ -76,15 +87,11 @@ impl Scopes {
                 })
             })
         };
-        let custom = imported.map(|r| r.bind(device, &pipeline.get_bind_group_layout(1)));
-        Self {
-            pipeline,
-            custom,
-            pixels: bind(256 * 144),
-            histogram: bind(HIST_BINS),
-            waveform: bind(WORDS),
-            bins,
-        }
+        [bind(256*144),bind(256*144+1),bind(HIST_BINS),bind(WORDS)]
+    }
+
+    pub(super) fn rebind(&mut self,device:&wgpu::Device,input:&crate::Input<'_>,lut:&wgpu::TextureView,sampler:&wgpu::Sampler,settings:&wgpu::Buffer){
+        [self.pixels,self.sampled,self.histogram,self.waveform]=Self::bindings(device,&self.pipeline,&self.bins,input,lut,sampler,settings);
     }
 
     /// Call only when scopes are due. No submission, mapping or waiting here.
@@ -114,18 +121,31 @@ impl Scopes {
             (&self.histogram[slot], HIST_BINS)
         };
         encoder.clear_buffer(&self.bins, 0, Some((words * 4) as u64));
-        self.dispatch(encoder, binding, timestamp_writes);
+        self.dispatch(encoder, binding, false, timestamp_writes);
     }
 
     pub(crate) fn sample(&self, encoder: &mut wgpu::CommandEncoder, dest: &wgpu::Buffer) {
-        self.dispatch(encoder, &self.pixels[0], None);
+        self.dispatch(encoder, &self.pixels[0], false, None);
         encoder.copy_buffer_to_buffer(&self.bins, 0, dest, 0, 256 * 144 * 4);
+    }
+
+    /// GPU-only 256 by 144 graded RGBA8 survey plus the exact spot-meter pixel.
+    /// The caller can bind buffer() as read-only storage in the next pass.
+    pub fn survey(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.dispatch(encoder, &self.sampled[0], false, None);
+    }
+
+    /// One graded pixel only. Use the same offset and binding as the full
+    /// survey, so moving the inspector needs no additional pipeline or LUT.
+    pub fn spot(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.dispatch(encoder, &self.sampled[0], true, None);
     }
 
     fn dispatch(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         binding: &wgpu::BindGroup,
+        spot: bool,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -137,7 +157,7 @@ impl Scopes {
         if let Some(group) = &self.custom {
             pass.set_bind_group(1, group, &[]);
         }
-        pass.dispatch_workgroups(256 / 16, 144 / 8, 1);
+        if spot { pass.dispatch_workgroups(1,1,1); } else { pass.dispatch_workgroups(256 / 16, 144 / 8, 1); }
     }
 
     /// Four 256-bin u32 histograms (R,G,B,Y), then optional raw density.

@@ -58,6 +58,8 @@ pub(super) fn volume(
 }
 
 impl Cube {
+    pub fn size(&self) -> u32 { self.edge }
+
     /// Parse once on import. The fastest-varying input axis is red.
     pub fn parse(text: &str) -> Result<Self, &'static str> {
         if text.len() > 16 * 1024 * 1024 {

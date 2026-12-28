@@ -29,18 +29,34 @@ fn available(bits: u8, preferred: usize) -> Result<Option<usize>> {
         .find(|i| bits & (1 << i) != 0))
 }
 
+fn pitch(width: u32) -> Option<u32> {
+    width
+        .checked_mul(4)?
+        .checked_next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+fn stride(width: u32, height: u32, bytes: usize) -> Result<u32> {
+    let tight = width.checked_mul(4).ok_or("RGBA stride overflow")?;
+    let padded = pitch(width).ok_or("RGBA pitch overflow")?;
+    [tight, padded]
+        .into_iter()
+        .find(|&n| n != 0 && height != 0 && u64::from(n) * u64::from(height) == bytes as u64)
+        .ok_or_else(|| "invalid RGBA8 output dimensions".into())
+}
+
 pub struct Upload {
     texture: Texture,
+    pitch: u32,
     buffers: [Buffer; 2],
     state: Arc<AtomicU8>,
     next: usize,
 }
 
 impl Upload {
-    /// Provide the same RGBA8 camera texture bound to the monitor. Supported
-    /// widths (640, 1024, 1280...) have a naturally aligned copy pitch.
+    /// Decode directly into WebGPU-aligned rows even for odd-width JPEGs.
+    /// The common 640/1024/1280 preview widths require no padding.
     pub fn new(device: &Device, texture: &Texture) -> Result<Self> {
-        let size = u64::from(texture.width()) * u64::from(texture.height()) * 4;
+        let pitch = pitch(texture.width()).ok_or("unsupported preview width")?;
+        let size = u64::from(pitch) * u64::from(texture.height());
         if texture.dimension() != TextureDimension::D2
             || texture.depth_or_array_layers() != 1
             || texture.sample_count() != 1
@@ -48,7 +64,6 @@ impl Upload {
             || !texture
                 .usage()
                 .contains(TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING)
-            || !(texture.width() * 4).is_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
             || size > device.limits().max_buffer_size
         {
             return Err("unsupported live preview texture".into());
@@ -63,6 +78,7 @@ impl Upload {
         });
         Ok(Self {
             texture: texture.clone(),
+            pitch,
             buffers,
             state: Arc::new(AtomicU8::new(AVAILABLE)),
             next: 0,
@@ -119,7 +135,7 @@ impl Decoded<'_> {
                 buffer,
                 layout: TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(owner.texture.width() * 4),
+                    bytes_per_row: Some(owner.pitch),
                     rows_per_image: None,
                 },
             },
@@ -140,6 +156,18 @@ impl Decoded<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn padded_or_tight_rows_only() {
+        for n in [1, 63, 64, 65, 677, 1024, 1280] {
+            let row = pitch(n).unwrap();
+            assert!(row.is_multiple_of(256) && row - n * 4 < 256);
+            assert_eq!(stride(n, 3, (row * 3) as usize).unwrap(), row);
+            assert_eq!(stride(n, 3, (n * 12) as usize).unwrap(), n * 4);
+            assert!(stride(n, 3, (n * 12 - 1) as usize).is_err());
+            assert!(stride(n, 0, 0).is_err());
+        }
+        assert!(pitch(u32::MAX).is_none());
+    }
     #[test]
     fn only_reuse_completed_slots() {
         for next in [0, 1] {

@@ -224,6 +224,9 @@ mod tests {
             panic!("Expected a Settings uniform");
         };
         assert_eq!(*span as usize, size_of::<crate::Uniforms>());
+        let (composite, members) = members.split_last().unwrap();
+        assert_eq!(composite.name.as_deref(), Some("composite"));
+        assert_eq!(composite.offset as usize,std::mem::offset_of!(crate::Uniforms,composite));
         let (crop, members) = members.split_last().unwrap();
         assert_eq!(crop.name.as_deref(), Some("crop"));
         assert_eq!(

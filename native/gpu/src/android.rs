@@ -1,4 +1,4 @@
-//! The standalone probe targets API 30+. The app and its transport remain at API 28.
+//! Platform JPEG decoder for the API 30+ native renderer and its probes.
 use super::Result;
 use std::{ffi::c_void, ptr::null_mut};
 
@@ -28,11 +28,30 @@ impl Drop for Image {
     }
 }
 
-pub struct Decoder;
+pub struct Decoder {
+    #[cfg(feature = "jpeg-bench")]
+    pub bench: Probe,
+}
+#[cfg(feature = "jpeg-bench")]
+#[derive(Default)]
+pub struct Probe {
+    pub copy: bool,
+    scratch: Vec<u8>,
+    timings: Vec<[u32; 3]>,
+}
+#[cfg(feature = "jpeg-bench")]
+impl Probe {
+    pub fn take(&mut self) -> Vec<[u32; 3]> {
+        std::mem::take(&mut self.timings)
+    }
+}
 
 impl Decoder {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self {
+            #[cfg(feature = "jpeg-bench")]
+            bench: Probe::default(),
+        })
     }
 
     pub fn decode(
@@ -43,14 +62,12 @@ impl Decoder {
         mut rgba: wgpu::WriteOnly<'_, [u8]>,
     ) -> Result<()> {
         const RGBA_8888: i32 = 1;
-        let stride = (width as usize).checked_mul(4).ok_or("invalid width")?;
-        if width == 0
-            || height == 0
-            || jpeg.is_empty()
-            || stride.checked_mul(height as usize) != Some(rgba.len())
-        {
+        let stride = super::stride(width, height, rgba.len())? as usize;
+        if jpeg.is_empty() {
             return Err("invalid JPEG buffer dimensions".into());
         }
+        #[cfg(feature = "jpeg-bench")]
+        let start = std::time::Instant::now();
         let mut raw = null_mut();
         // SAFETY: the decoder borrows jpeg until the Image guard goes out of scope.
         // The output is exclusively borrowed, sized for RGBA8 and never escapes this call.
@@ -70,12 +87,34 @@ impl Decoder {
             {
                 return Err("unexpected Android JPEG dimensions or stride".into());
             }
-            let status = AImageDecoder_decodeImage(
-                decoder.0,
-                rgba.as_raw_element_ptr().as_ptr(),
-                stride,
-                rgba.len(),
-            );
+            let pixels = rgba.as_raw_element_ptr().as_ptr();
+            #[cfg(feature = "jpeg-bench")]
+            let pixels = if self.bench.copy {
+                self.bench.scratch.resize(rgba.len(), 0);
+                self.bench.scratch.as_mut_ptr()
+            } else {
+                pixels
+            };
+            #[cfg(feature = "jpeg-bench")]
+            let ready = start.elapsed();
+            let status = AImageDecoder_decodeImage(decoder.0, pixels, stride, rgba.len());
+            #[cfg(feature = "jpeg-bench")]
+            {
+                let decoded = start.elapsed();
+                drop(decoder);
+                if self.bench.copy && status == 0 {
+                    std::ptr::copy_nonoverlapping(
+                        pixels,
+                        rgba.as_raw_element_ptr().as_ptr(),
+                        rgba.len(),
+                    );
+                }
+                self.bench.timings.push([
+                    ready.as_micros() as u32,
+                    (decoded - ready).as_micros() as u32,
+                    (start.elapsed() - decoded).as_micros() as u32,
+                ]);
+            }
             if status != 0 {
                 return Err(format!("AImageDecoder status {status}").into());
             }

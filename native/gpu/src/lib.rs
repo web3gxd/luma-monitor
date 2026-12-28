@@ -7,6 +7,7 @@ use reference::Settings;
 struct Uniforms {
     settings: Settings,
     crop: [u32; 4],
+    composite: [u32; 4],
 }
 use wgpu::{util::DeviceExt, *};
 
@@ -65,7 +66,13 @@ impl Input<'_> {
     }
 }
 
+struct TextureResources {
+    lut:TextureView,
+    sampler:Sampler,
+}
+
 pub struct Monitor {
+    textures:Option<TextureResources>,
     pipeline: RenderPipeline,
     bindings: [BindGroup; 2],
     settings: Buffer,
@@ -185,30 +192,7 @@ impl Monitor {
             multiview_mask: None,
             cache: None,
         });
-        let bindings = input.groups(|resource| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("camera and LUT"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource,
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(&lut),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(&sampler),
-                    },
-                    BindGroupEntry {
-                        binding: 3,
-                        resource: settings.as_entire_binding(),
-                    },
-                ],
-            })
-        });
+        let bindings = Self::bind(device,&pipeline,&input,&lut,&sampler,&settings);
         let resources = imported.map(|cube| cube.upload(device, queue));
         let scopes = scopes::Scopes::new(
             device,
@@ -224,12 +208,62 @@ impl Monitor {
             (r.params, group)
         });
         Self {
+            textures: size.is_none().then_some(TextureResources{lut,sampler}),
             pipeline,
             custom,
             bindings,
             settings,
             scopes,
         }
+    }
+
+    fn bind(device:&Device,pipeline:&RenderPipeline,input:&Input<'_>,lut:&TextureView,sampler:&Sampler,settings:&Buffer)->[BindGroup;2]{
+        input.groups(|resource| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("camera and LUT"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource,
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(lut),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(sampler),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: settings.as_entire_binding(),
+                    },
+                ],
+            })
+        })
+    }
+
+    /// Keep compiled pipelines, scope storage, calibration and custom LUTs
+    /// alive when a camera resolution changes or a portrait replaces a landscape.
+    pub fn rebind_texture(&mut self,device:&Device,frame:&TextureView)->Result<(),&'static str>{
+        let r=self.textures.as_ref().ok_or("mapped input has fixed dimensions")?;
+        let input=Input::Texture(frame);
+        self.bindings=Self::bind(device,&self.pipeline,&input,&r.lut,&r.sampler,&self.settings);
+        self.scopes.rebind(device,&input,&r.lut,&r.sampler,&self.settings);
+        Ok(())
+    }
+
+    /// Output alpha is used as the graded chroma matte only in the native UI.
+    pub fn chroma(&self,queue:&Queue,threshold:u8){
+        let key=u32::from(threshold);
+        queue.write_buffer(&self.settings,std::mem::offset_of!(Uniforms,composite) as u64,&key.to_le_bytes());
+    }
+
+    /// Coordinates in source pixels before the assist overlay.
+    pub fn inspect_at(&self, queue: &Queue, x: u16, y: u16) {
+        let packed = u32::from(x) | (u32::from(y) << 16);
+        queue.write_buffer(&self.settings, std::mem::offset_of!(Uniforms, crop) as u64 + 12, &packed.to_le_bytes());
     }
 
     pub fn configure(&self, queue: &Queue, settings: &Settings) {
