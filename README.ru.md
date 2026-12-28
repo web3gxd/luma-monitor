@@ -4,13 +4,13 @@
 
 **Преврати телефон на Android или компьютер с Windows в монитор для Sony ZV-E10 первого поколения.** Следи за фокусом и экспозицией. На Windows снимай сразу на компьютер и отбирай фото для Lightroom.
 
-[Android 9+ · APK](https://github.com/web3gxd/luma-monitor/releases/download/v0.5/LUMA-Monitor-0.5-android.apk)　 [Windows x64 · ZIP](https://github.com/web3gxd/luma-monitor/releases/download/v0.5/LUMA-Monitor-0.5-windows-x64.zip)
+Android 9+ · Windows x64
 
-[English](README.md) · [Все версии](https://github.com/web3gxd/luma-monitor/releases)
+[English](README.md) · [Собрать приложение](docs/BUILD.md)
 
 ## Подключи камеру
 
-1. Установи APK или распакуй ZIP и запусти **LUMA Monitor.exe**. Откроется деморежим.
+1. После сборки установи APK или распакуй ZIP и запусти **LUMA Monitor.exe**. Откроется деморежим.
 2. На камере отключи управление смартфоном. Включи **PC Remote** и выбери USB или Wi-Fi.
 3. Подключи кабель с передачей данных или войди в сеть камеры. В LUMA нажми **Подключить Sony** и выбери тот же способ подключения.
 
@@ -24,4 +24,4 @@
 
 ![Просмотр фото на Windows с гистограммой и оценками](docs/windows.jpg)
 
-[Сборка](docs/BUILD.md) · [GPLv3](LICENSE) · [Авторы](docs/CREDITS.md)
+[GPLv3](LICENSE) · [Авторы](docs/CREDITS.md)
