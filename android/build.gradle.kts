@@ -10,8 +10,18 @@ android {
     namespace = "dev.luma.monitor"
     compileSdk = 35
 
+    val surface = providers.gradleProperty("lumaSurface").orNull == "true"
+    buildFeatures { buildConfig = true }
     defaultConfig {
+        buildConfigField("boolean", "SURFACE", surface.toString())
         applicationId = "dev.luma.monitor"
+        val preview = providers.gradleProperty("lumaPreview").orNull == "true"
+        if (preview) {
+            require(surface)
+            applicationIdSuffix = ".vulkan"
+            versionNameSuffix = "-preview.6"
+        }
+        manifestPlaceholders["appLabel"] = if (preview) "LUMA Vulkan" else "LUMA Monitor"
         minSdk = 28
         targetSdk = 35
         versionCode = 6
@@ -20,6 +30,13 @@ android {
 
     sourceSets["main"].apply {
         java.srcDir("../shared")
+        java.srcDir("../native/gpu/examples/android")
+        if (surface) {
+            require(providers.gradleProperty("lumaNative").orNull == "true")
+            val libs = file("../build/surface/jniLibs")
+            require(libs.resolve("arm64-v8a/libandroid_surface.so").isFile) { "Build -Gpu -SurfaceProbe -CompactSurface first" }
+            jniLibs.srcDir(libs)
+        }
         assets.srcDir("../web")
         if (providers.gradleProperty("lumaNative").orNull == "true") {
             val core = file("../build/native/jniLibs")

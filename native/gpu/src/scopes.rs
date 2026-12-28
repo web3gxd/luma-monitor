@@ -9,6 +9,7 @@ pub const WORDS: usize = HIST_BINS + WIDTH * HEIGHT;
 
 pub struct Scopes {
     pipeline: wgpu::ComputePipeline,
+    pixels: [wgpu::BindGroup; 2],
     histogram: [wgpu::BindGroup; 2],
     waveform: [wgpu::BindGroup; 2],
     bins: wgpu::Buffer,
@@ -79,6 +80,7 @@ impl Scopes {
         Self {
             pipeline,
             custom,
+            pixels: bind(256 * 144),
             histogram: bind(HIST_BINS),
             waveform: bind(WORDS),
             bins,
@@ -112,6 +114,20 @@ impl Scopes {
             (&self.histogram[slot], HIST_BINS)
         };
         encoder.clear_buffer(&self.bins, 0, Some((words * 4) as u64));
+        self.dispatch(encoder, binding, timestamp_writes);
+    }
+
+    pub(crate) fn sample(&self, encoder: &mut wgpu::CommandEncoder, dest: &wgpu::Buffer) {
+        self.dispatch(encoder, &self.pixels[0], None);
+        encoder.copy_buffer_to_buffer(&self.bins, 0, dest, 0, 256 * 144 * 4);
+    }
+
+    fn dispatch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        binding: &wgpu::BindGroup,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Graded scopes"),
             timestamp_writes,

@@ -19,6 +19,8 @@ import java.nio.file.Files;
 final class AndroidBridge {
     volatile String displayCutouts = "[]";
     volatile int cornerRadius;
+    volatile String displayCorners = "[]";
+    @JavascriptInterface public String corners() { return displayCorners; }
     @JavascriptInterface public int radius() { return cornerRadius; }
     @JavascriptInterface public String cutouts() { return displayCutouts; }
     private final Activity activity;
@@ -27,6 +29,16 @@ final class AndroidBridge {
     private Uri pending;
     private File legacy;
     private boolean written;
+    volatile VulkanPreview renderer;
+    @JavascriptInterface public boolean vulkan() { return renderer!=null; }
+    @JavascriptInterface public void releasePreview() {
+        VulkanPreview current=renderer;
+        if(current!=null) activity.runOnUiThread(current::reset);
+    }
+    @JavascriptInterface public String snapshot() {
+        VulkanPreview current=renderer;
+        return current==null?"":current.snapshot();
+    }
 
     AndroidBridge(Activity activity) {
         this.activity = activity;

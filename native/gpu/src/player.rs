@@ -27,11 +27,14 @@ pub struct Player {
     queue: Queue,
     monitor: Monitor,
     settings: Settings,
+    crop: [u32; 3],
     amount: Option<u8>,
     panel: Option<Waveform>,
     decoder: Decoder,
     upload: Upload,
     view: TextureView,
+    spare: Option<Buffer>,
+    sample: Option<(Buffer, std::sync::mpsc::Receiver<bool>)>,
 }
 
 impl Player {
@@ -83,12 +86,59 @@ impl Player {
             queue: queue.clone(),
             monitor,
             settings: Settings::default(),
+            crop: [0; 3],
             amount: imported.map(|_| 100),
             panel: None,
+            spare: None,
+            sample: None,
             decoder: Decoder::new()?,
             upload: Upload::new(device, &input)?,
             view: texture(TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()),
         })
+    }
+
+    /// One pending read at most. A slow GPU never stalls live presentation.
+    pub fn meter(&mut self, request: bool, out: &mut [u8]) -> Result<bool> {
+        use std::sync::mpsc::{TryRecvError, channel};
+        const BYTES: usize = 256 * 144 * 4;
+        if out.len() != BYTES {
+            return Err("unexpected meter buffer".into());
+        }
+        let mut ready = false;
+        if let Some((buf, rx)) = &self.sample {
+            self.device.poll(PollType::Poll)?;
+            match rx.try_recv() {
+                Ok(true) => {
+                    out.copy_from_slice(&buf.get_mapped_range(..)?);
+                    buf.unmap();
+                    ready = true;
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                _ => return Err("meter read failed".into()),
+            }
+        }
+        if let Some((b, _)) = self.sample.take() {
+            self.spare = Some(b);
+        }
+        if request {
+            let buffer = self.spare.take().unwrap_or_else(|| {
+                self.device.create_buffer(&BufferDescriptor {
+                    label: Some("mobile metering"),
+                    size: BYTES as u64,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.monitor.scopes.sample(&mut enc, &buffer);
+            self.queue.submit([enc.finish()]);
+            let (tx, rx) = channel();
+            buffer.map_async(MapMode::Read, .., move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+            self.sample = Some((buffer, rx));
+        }
+        Ok(ready)
     }
 
     fn invalidate_panel(&mut self) {
@@ -97,12 +147,30 @@ impl Player {
         }
     }
 
+    /// Display only. The meter and recording continue to use the whole source.
+    /// The center and reciprocal zoom are normalized to 0..65536.
+    pub fn crop(&mut self, crop: [u32; 3]) -> Result<()> {
+        if crop.iter().any(|&v| v > 65536) {
+            return Err("invalid crop".into());
+        }
+        if self.crop != crop {
+            self.queue.write_buffer(
+                &self.monitor.settings,
+                std::mem::offset_of!(crate::Uniforms, crop) as u64,
+                bytemuck::bytes_of(&crop),
+            );
+            self.crop = crop;
+        }
+        Ok(())
+    }
+
     pub fn configure(&mut self, settings: &Settings) {
         if self.settings == *settings {
             return;
         }
         // Scopes always read the graded input before screen-space assists.
         if self.settings.profile != settings.profile {
+            self.sample = None;
             self.invalidate_panel();
         }
         self.monitor.configure(&self.queue, settings);

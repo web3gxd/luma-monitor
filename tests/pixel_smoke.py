@@ -29,9 +29,9 @@ JAVA = Path("android/src/main/java/dev/luma/monitor")
 ADB = Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb"
 
 
-def build(work, usb, recovery, native=False):
+def build(work, usb, recovery, native=False, surface=False):
     # Keep CDP, the simulated USB endpoint and localhost out of shipping sources.
-    for folder in ("android/src/main", "shared", "web"):
+    for folder in ("android/src/main", "shared", "web", "native/gpu/examples/android"):
         shutil.copytree(ROOT / folder, work / folder)
     for name in ("build.gradle.kts", "settings.gradle.kts", "gradle.properties"):
         shutil.copyfile(ROOT / "android" / name, work / "android" / name)
@@ -45,7 +45,7 @@ def build(work, usb, recovery, native=False):
 
     replace("android/build.gradle.kts", 'applicationId = "dev.luma.monitor"', f'applicationId = "{PACKAGE}"')
     manifest = "android/src/main/AndroidManifest.xml"
-    replace(manifest, 'android:label="LUMA Monitor"', 'android:label="LUMA QA"')
+    replace(manifest, 'android:label="${appLabel}"', 'android:label="LUMA QA"')
     replace(manifest, 'android:name=".MainActivity"', 'android:name=".MainActivity" android:screenOrientation="landscape"')
     replace(manifest, '<uses-permission android:name="android.permission.RECORD_AUDIO" />', '')
     replace(JAVA / "MainActivity.java", '() -> AndroidUsb.open(getApplicationContext())',
@@ -90,6 +90,10 @@ def build(work, usb, recovery, native=False):
             T jpeg = capture.read(replay);""".replace("BARE", str(usb == "jpeg").lower()))
     wrapper = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
     flags = []
+    if surface:
+        libs = Path("build/surface/jniLibs")
+        shutil.copytree(ROOT / libs, work / libs)
+        flags.append("-PlumaSurface=true")
     if native:
         libs = Path("build/native/jniLibs")
         shutil.copytree(ROOT / libs, work / libs)
@@ -175,7 +179,7 @@ class Pixel:
         self.guard(home=True)
         if self.shell("pm list packages " + PACKAGE):
             raise RuntimeError("QA package already exists, leaving it untouched")
-        if "Success" not in self.adb("install", str(apk)):
+        if "Success" not in self.adb("install", "--no-streaming", str(apk)):
             raise RuntimeError("QA install failed")
         stack.callback(self.remove)
         self.adb("reverse", "--no-rebind", "tcp:15740", f"tcp:{port}")
@@ -308,6 +312,91 @@ class Pixel:
         assert self.js("!online&&!rateHint")
         print("PASS menu, freeze, reduced throughput and disconnect release the display request", flush=True)
 
+    def verify_surface(self):
+        self.guard()
+        def step(action, condition):
+            self.js(action+";true")
+            for _ in range(45):
+                time.sleep(.1)
+                if self.js("online&&$('warning').hidden&&("+condition+")"):
+                    return
+            raise AssertionError(action)
+
+        # Simulate the tally only. Never send a camera command.
+        import math
+        self.js("""window.realStatus=displayStatus;
+            displayStatus=s=>realStatus({...s,rec:1});displayStatus(status);
+            $('arrangement').value="panel";refreshOptions();true""")
+        time.sleep(.5)
+        stroke=self.js("""(()=>{const s=getComputedStyle(view,'::after');
+            return [Android.corners(),s.borderRadius,s.inset,getComputedStyle(view).outlineStyle,
+                devicePixelRatio,view.getBoundingClientRect().toJSON()]})()""")
+        print("REC corners",stroke,flush=True)
+        assert stroke[2:4] == ["2px","none"]
+        radii,dpr,box=json.loads(stroke[0]),stroke[4],stroke[5]
+        self.guard()
+        raw=subprocess.check_output([ADB,"-s",self.serial,"exec-out","screencap","-p"],timeout=10)
+        self.guard()
+        with Image.open(BytesIO(raw)) as image:
+            # Follow the middle of the red stroke along both physical left corners.
+            for index,edge in ((0,0),(3,image.height-1)):
+                radius=radii[index]
+                if radius<10*dpr or box["left"]>1 or box["top"]>1:
+                    continue
+                middle=radius-3.5*dpr
+                hits=0
+                for degree in range(0,91,3):
+                    a=math.radians(degree)
+                    x=round(radius-middle*math.cos(a))
+                    y=abs(edge-round(radius-middle*math.sin(a)))
+                    r,g,b=image.getpixel((x,y))[:3]
+                    hits+=r>200 and max(g,b)<145
+                assert hits>=30,(index,hits)
+                print("PASS REC arc",index,hits,"/ 31",flush=True)
+        self.js("displayStatus=realStatus;view.classList.remove('recording');true")
+        step("$('zoom').click()", "presenting&&viewZoom()===2")
+        step("zoom=1;$('safe').checked=$('crop').checked=true;refreshOptions()", "presenting&&viewZoom()>1&&viewZoom()<2")
+        step("setLock(true);shown=0","locked&&presenting")
+        time.sleep(.6)
+        assert self.js("shown===0")
+        step("setLock(false);$('crop').checked=false;refreshOptions()", "presenting&&shown>0")
+        for plot in ("hist","rgb","vector","parade","wave"):
+            step(f"$('plot').value='{plot}';refreshOptions();shown=0","presenting&&shown>0")
+        step("$('freeze').click()", "frozen&&!presenting&&!acceptPreview")
+        step("$('freeze').click()", "!frozen&&presenting")
+        step("$('compare').click()", "!!compare&&!presenting")
+        step("$('compare').click()", "!compare&&presenting")
+        step("$('inspect').click()", "inspector&&!presenting")
+        step("$('inspect').click()", "!inspector&&presenting")
+        print("PASS Vulkan zoom, crop, clean, all scopes, freeze, compare, inspector and return",flush=True)
+
+    def compare_surface(self, work, profile, seconds):
+        # Same APK, USB fixture, camera session, overlay and display. Change only the frame path.
+        from PIL import ImageChops, ImageStat
+        self.js("window.useNative=previewRequest;true")
+        pictures={}
+        for native in (False,True,True,False,True,False,False,True):
+            self.guard()
+            which = "rust" if native else "web"
+            self.js("previewRequest="+("useNative" if native else "(()=> 'frame')")+";true")
+            time.sleep(1)
+            assert self.js("presenting") is native, which
+            if which not in pictures:
+                self.guard()
+                raw=subprocess.check_output([ADB,"-s",self.serial,"exec-out","screencap","-p"],timeout=10)
+                self.guard()
+                with Image.open(BytesIO(raw)) as image:
+                    w,h=image.size
+                    pictures[which]=image.crop((w//4,h//4,w*2//3,h*2//3)).convert("RGB")
+                if len(pictures)==2:
+                    delta=ImageStat.Stat(ImageChops.difference(pictures["web"],pictures["rust"]))
+                    print("Preview screen RGB absolute difference",delta.mean,flush=True)
+                    assert max(delta.mean)<10 and max(ImageStat.Stat(pictures["rust"]).stddev)>10
+            print("PATH",which,flush=True)
+            self.sample(profile,True,seconds,work)
+            assert self.js("presenting") is native, which
+        self.js("previewRequest=useNative;true")
+
     def check_damaged_frame(self):
         self.guard()
         result = self.js("""(async()=>{
@@ -412,6 +501,8 @@ class Pixel:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-surface", action="store_true", help="ABBA+BAAB with on-device display check")
+    parser.add_argument("--surface", action="store_true", help="Require integrated Vulkan display")
     parser.add_argument("--native", action="store_true", help="Include the prebuilt ARM64 core and require JNI")
     parser.add_argument("--serial", required=True, help="Explicit ADB target. Leave the test phone on its launcher.")
     parser.add_argument("--usb-replay", nargs="?", const="sony", choices=("sony", "jpeg"),
@@ -432,12 +523,16 @@ if __name__ == "__main__":
         parser.error("Use separate runs for renderer termination and color verification")
     if args.cadence and (args.compare or args.recovery or args.resolve or args.sustain != 1):
         parser.error("Use a separate run for --cadence")
+    if args.compare_surface and not args.surface:
+        parser.error("--compare-surface requires --surface")
+    if args.surface and (not args.native or args.compare or args.cadence):
+        parser.error("--surface requires --native and a single path")
     phone = Pixel(args.serial)
     phone.guard(home=True)
     (ROOT / "build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/"build", prefix="pixel-") as directory, ExitStack() as cleanup:
         work = Path(directory)
-        apk = build(work, args.usb_replay, args.recovery, args.native)
+        apk = build(work, args.usb_replay, args.recovery, args.native, args.surface)
         phone.attach(apk, start_fixture(cleanup), cleanup)
         assert phone.js("Android.rust()") is args.native, "Unexpected PTP/IP backend"
         if args.cadence:
@@ -449,8 +544,15 @@ if __name__ == "__main__":
             runs += runs[::-1]
         print(f"Simulated USB packets ({args.usb_replay})" if args.usb_replay else "Simulated PTP/IP over ADB", flush=True)
         for profile, direct in runs:
+            if args.compare_surface:
+                phone.compare_surface(work,profile,args.seconds)
+                continue
             for i in range(args.sustain):
                 phone.sample(profile, direct, args.seconds, work, resume=i > 0)
+        if args.surface:
+            assert phone.js("presenting&&document.documentElement.classList.contains('vulkan')"), "Vulkan fallback"
+            print("PASS integrated Vulkan")
+            phone.verify_surface()
         phone.check_damaged_frame()
         if args.recovery:
             phone.recovery(args.recovery, cleanup)

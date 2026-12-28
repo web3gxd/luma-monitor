@@ -24,7 +24,7 @@ def surface_library(compact=False):
         raise FileNotFoundError(f"Run native/build.ps1 -Gpu -SurfaceProbe{flag} first")
     image = library.read_bytes()
     check_arm64(image)
-    for method in ("start", "stop", "attach", "detach", "resize", "submit", "configure", "waveform", "updates"):
+    for method in ("start", "stop", "attach", "detach", "resize", "submit", "configure", "waveform", "updates", "meter"):
         assert f"Java_dev_luma_monitor_NativeDisplay_{method}\0".encode() in image, method
     print(f"Surface {profile} ARM64 {len(image)} bytes sha256={sha256(image).hexdigest()}")
     return library

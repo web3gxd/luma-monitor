@@ -223,7 +223,13 @@ mod tests {
         let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
             panic!("Expected a Settings uniform");
         };
-        assert_eq!(*span as usize, size_of::<Settings>());
+        assert_eq!(*span as usize, size_of::<crate::Uniforms>());
+        let (crop, members) = members.split_last().unwrap();
+        assert_eq!(crop.name.as_deref(), Some("crop"));
+        assert_eq!(
+            crop.offset as usize,
+            std::mem::offset_of!(crate::Uniforms, crop)
+        );
         macro_rules! check_fields {
             ($($name:ident),+) => {
                 let expected = [$( (stringify!($name), std::mem::offset_of!(Settings, $name)) ),+];

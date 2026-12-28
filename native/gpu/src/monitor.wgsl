@@ -1,4 +1,4 @@
-// Same 32 bytes as reference::Settings. Source, Resolve and target use code
+// First 32 bytes match reference::Settings. Source, Resolve and target use code
 // values throughout, with no sRGB hardware transfer function.
 struct Settings {
     profile: u32,
@@ -9,6 +9,7 @@ struct Settings {
     white: u32,
     black: u32,
     flip: u32,
+    crop: vec4u,
 }
 
 @group(0) @binding(1) var lut: texture_3d<f32>;
@@ -62,7 +63,12 @@ fn palette(code: u32) -> vec3f {
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let size = source_size();
     let screen = vec2u(pos.xy);
-    let p = vec2u(select(screen.x, size.x - 1u - screen.x, s.flip != 0u), screen.y);
+    var p = vec2u(select(screen.x, size.x - 1u - screen.x, s.flip != 0u), screen.y);
+    if s.crop.z != 0u {
+        let span = vec2f(size);
+        let point = vec2f(s.crop.xy) * span + (vec2f(p) + 0.5 - span * 0.5) * f32(s.crop.z);
+        p = vec2u(clamp(point / 65536.0,vec2f(0.0),span - 1.0));
+    }
     let src = grade(p);
     // Explicit rounding keeps RGBA8 output identical to the compute histogram.
     // UNORM store conversion alone can round half codes differently on Intel Arc.

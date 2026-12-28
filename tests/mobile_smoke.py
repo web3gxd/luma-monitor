@@ -36,6 +36,13 @@ CHECK_TARGETS = """() => {
         const mid=document.elementFromPoint(rc.x+rc.width*.5,rc.y+rc.height*.5);
         if(mid?.closest('#dock button')||(mid?.closest('aside')&&id!='plot'&&id!='clip'))fail[id]=['covered'];
     }
+    const rec=getComputedStyle(view,'::after'),box=view.getBoundingClientRect();
+    if(rec.content==='none'||getComputedStyle(view).outlineStyle!=='none')fail.stroke=true;
+    for(const [name,x,y] of [['TopLeft',box.left,box.top],['TopRight',w-box.right,box.top],
+            ['BottomRight',w-box.right,h-box.bottom],['BottomLeft',box.left,h-box.bottom]]){
+        const arc=parseFloat(rec['border'+name+'Radius']);
+        if(Math.abs(arc-Math.max(0,r-Math.max(0,x,y)-2))>.1)fail[name]=arc;
+    }
     return {visible:controls.length,fail};
 }"""
 

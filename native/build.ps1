@@ -62,6 +62,10 @@ try {
                 'surface-small'
             } else { 'release' }
             Invoke-MonitorCargo build --profile $profile --target $target --example android_surface --features surface-bridge
+            if ($CompactSurface) {
+                $destination = New-Item -ItemType Directory -Force -Path "$root\build\surface\jniLibs\arm64-v8a"
+                Copy-Item -LiteralPath "$PSScriptRoot\gpu\target\$target\$profile\examples\libandroid_surface.so" -Destination $destination
+            }
         }
         if (!$Gpu) {
             $abi = New-Item -ItemType Directory -Force -Path "$build\jniLibs\arm64-v8a"

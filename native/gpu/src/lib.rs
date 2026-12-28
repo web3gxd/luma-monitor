@@ -1,6 +1,13 @@
 //! Image processing without a window or a JVM. A host may supply its own camera texture.
 //! The monitor image is 1:1 with the source. Scaling to the screen happens after assists.
 use reference::Settings;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+struct Uniforms {
+    settings: Settings,
+    crop: [u32; 4],
+}
 use wgpu::{util::DeviceExt, *};
 
 pub mod cube;
@@ -146,7 +153,7 @@ impl Monitor {
         });
         let settings = device.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("monitor options"),
-            contents: bytemuck::bytes_of(&Settings::default()),
+            contents: bytemuck::bytes_of(&Uniforms::default()),
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         });
         let size = match input {

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "LUMA Monitor"
 
 
-def android_identity(apk, version, code):
+def android_identity(apk, version, code, package):
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     tools = max(
         (
@@ -25,7 +25,7 @@ def android_identity(apk, version, code):
         key=lambda p: tuple(map(int, p.name.split("."))),
     )
     info = subprocess.check_output([tools / "aapt2.exe", "dump", "badging", apk], encoding="utf-8")
-    assert f"package: name='dev.luma.monitor' versionCode='{code}' versionName='{version}' " in info, (
+    assert f"package: name='{package}' versionCode='{code}' versionName='{version}' " in info, (
         "Wrong Android package"
     )
     assert "application-debuggable" not in info
@@ -55,7 +55,7 @@ def check_transport(image):
         assert f"Java_dev_luma_monitor_NativeCore_{method}\0".encode() in image, method
 
 
-def check(release, windows_only):
+def check(release, windows_only, preview=False):
     app = release / NAME
     config = (ROOT / "android/build.gradle.kts").read_text(encoding="utf-8")
     version = re.search(r'versionName\s*=\s*"([^"]+)"', config)[1]
@@ -92,10 +92,23 @@ def check(release, windows_only):
     if not windows_only:
         path = release / f"{NAME}.apk"
         code = int(re.search(r"versionCode\s*=\s*(\d+)", config)[1])
-        android_identity(path, version, code)
+        package = "dev.luma.monitor"
+        if preview:
+            package += ".vulkan"
+            version += re.search(r'versionNameSuffix\s*=\s*"([^"]+)"', config)[1]
+        android_identity(path, version, code, package)
         with ZipFile(path) as apk:
             assert apk.testzip() is None
-            assert [n for n in apk.namelist() if n.endswith(".so")] == ["lib/arm64-v8a/libluma_core.so"]
+            libraries = ["lib/arm64-v8a/libluma_core.so"]
+            if preview:
+                surface = "lib/arm64-v8a/libandroid_surface.so"
+                libraries.append(surface)
+                assert apk.getinfo(surface).compress_type == 0
+                renderer = apk.read(surface)
+                check_arm64(renderer)
+                for method in ("start", "stop", "attach", "detach", "submit", "configure", "meter"):
+                    assert f"Java_dev_luma_monitor_NativeDisplay_{method}\0".encode() in renderer, method
+            assert sorted(n for n in apk.namelist() if n.endswith(".so")) == sorted(libraries)
             lib = apk.getinfo("lib/arm64-v8a/libluma_core.so")
             assert lib.compress_type == 0, "Extracting another copy on install wastes space"
             image = apk.read(lib)
@@ -109,9 +122,10 @@ def check(release, windows_only):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vulkan-preview", action="store_true")
     parser.add_argument("--windows-only", action="store_true")
     parser.add_argument("--release", type=Path, default=ROOT / "release")
     if not __debug__:
         parser.error("Enable Python assertions")
     args = parser.parse_args()
-    check(args.release, args.windows_only)
+    check(args.release, args.windows_only, args.vulkan_preview)

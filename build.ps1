@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([switch]$WindowsOnly)
+param([switch]$WindowsOnly, [switch]$VulkanPreview)
+if ($WindowsOnly -and $VulkanPreview) { throw 'VulkanPreview needs Android' }
 $ErrorActionPreference = 'Stop'
 $name = 'LUMA Monitor'
 
@@ -26,6 +27,9 @@ $jdk = Find-MonitorJdk17
 Write-Host "JDK: $jdk"
 $build = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\build"
 $release = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\release"
+if ($VulkanPreview -and !$release.LinkType) {
+    $release = New-Item -ItemType Directory -Force -Path "$release\0.6.0-preview.6"
+}
 if ($build.LinkType -or $release.LinkType) { throw 'Expected local build and release directories.' }
 $stage = (New-Item -ItemType Directory -Path "$build\package-$([guid]::NewGuid())").FullName
 $classes = (New-Item -ItemType Directory -Path "$stage\classes").FullName
@@ -51,7 +55,12 @@ if (!$WindowsOnly) {
     $savedHome = $env:JAVA_HOME
     try {
         $env:JAVA_HOME = $jdk
-        & "$PSScriptRoot\gradlew.bat" --max-workers=2 -p "$PSScriptRoot\android" -PlumaNative=true assembleRelease lintDebug
+        $flags = @('-PlumaNative=true')
+        if ($VulkanPreview) {
+            & "$PSScriptRoot\native\build.ps1" -Gpu -SurfaceProbe -CompactSurface
+            $flags += '-PlumaSurface=true','-PlumaPreview=true'
+        }
+        & "$PSScriptRoot\gradlew.bat" --max-workers=2 -p "$PSScriptRoot\android" @flags assembleRelease lintDebug
         if ($LASTEXITCODE) { throw "Gradle failed ($LASTEXITCODE)" }
     } finally {
         $env:JAVA_HOME = $savedHome

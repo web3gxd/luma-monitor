@@ -7,7 +7,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <!-- The Sony Wi-Fi live view URL is HTTP. WebView serves bundled resources only. -->
     <application
-        android:label="LUMA Monitor"
+        android:label="${appLabel}"
         android:icon="@mipmap/monitor"
         android:roundIcon="@mipmap/monitor"
         android:allowBackup="false"

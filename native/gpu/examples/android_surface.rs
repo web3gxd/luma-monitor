@@ -47,6 +47,7 @@ struct Attached {
 struct Display {
     attached: Option<Attached>,
     player: Player,
+    pixels: Vec<u8>,
     adapter: Adapter,
     instance: Instance,
 }
@@ -119,6 +120,7 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_start<'a>(
             instance,
             adapter,
             player,
+            pixels: Vec::new(),
         }));
         Ok(())
     });
@@ -220,9 +222,13 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_configure<'a>(
     invoke(scope, |env| {
         display(|d| {
             let mut values = [0; 8];
-            if options.len(env)? != values.len() {
-                return Err("invalid settings".into());
+            let mut crop = [0_i32; 3];
+            match options.len(env)? {
+                8 => (),
+                11 => options.get_region(env, 8, &mut crop)?,
+                _ => return Err("invalid settings".into()),
             }
+            d.player.crop(crop.map(|v| v as u32))?;
             options.get_region(env, 0, &mut values)?;
             if values
                 .iter()
@@ -327,5 +333,24 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_updates(
 ) -> i32 {
     invoke(scope, |_| {
         display(|d| Ok(d.player.waveform_updates() as i32))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_meter<'a>(
+    scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    request: i32,
+    out: JByteArray<'a>,
+) -> i32 {
+    invoke(scope, |env| {
+        display(|d| {
+            d.pixels.resize(256 * 144 * 4, 0);
+            if d.player.meter(request != 0, &mut d.pixels)? {
+                out.set_region(env, 0, bytemuck::cast_slice(&d.pixels))?;
+                return Ok(1);
+            }
+            Ok(0)
+        })
     })
 }

@@ -94,8 +94,12 @@ public final class MainActivity extends Activity {
         web = new WebView(this);
         FrameLayout screen = new FrameLayout(this);
         screen.setBackgroundColor(0xFF000000);
+        if (BuildConfig.SURFACE && Build.VERSION.SDK_INT >= 30) {
+            bridge.renderer = new VulkanPreview(this);
+            screen.addView(bridge.renderer);
+        }
         screen.addView(web);
-        web.setBackgroundColor(0xFF101112);
+        web.setBackgroundColor(bridge.renderer == null ? 0xFF101112 : 0);
         screen.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30)
                 view.setPadding(0, 0, 0, insets.getInsets(WindowInsets.Type.ime()).bottom);
@@ -109,13 +113,17 @@ public final class MainActivity extends Activity {
             }
             String value = cutouts.append(']').toString();
             int radius = 0;
+            int[] radii = new int[4];
             if (Build.VERSION.SDK_INT >= 31) {
                 for (int position = 0; position < 4; position++) {
                     android.view.RoundedCorner corner = insets.getRoundedCorner(position);
-                    if (corner != null) radius = Math.max(radius, corner.getRadius());
+                    if (corner != null) radii[position] = corner.getRadius();
+                    radius = Math.max(radius, radii[position]);
                 }
             }
-            if (!value.equals(bridge.cutouts()) || radius != bridge.radius()) {
+            String corners = java.util.Arrays.toString(radii);
+            if (!value.equals(bridge.cutouts()) || !corners.equals(bridge.corners())) {
+                bridge.displayCorners = corners;
                 bridge.cornerRadius = radius;
                 bridge.displayCutouts = value;
                 if (web != null) web.evaluateJavascript("window.adjustCutout?.()", null);
@@ -137,13 +145,29 @@ public final class MainActivity extends Activity {
             WebViewCompat.addWebMessageListener(web, "JpegPreview", Collections.singleton("https://app.local"),
                 (view, message, origin, main, reply) -> {
                     if (!main || !LocalPage.local(origin) || previewPending || view != web || isDestroyed()) return;
+                    if (message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING) return;
                     previewPending = true;
-                    monitor.requestFrame(bytes -> lifecycle.post(() -> {
+                    String request = message.getData();
+                    VulkanPreview renderer = bridge.renderer;
+                    boolean nativeFrame = renderer != null && request != null && request.startsWith("vk");
+                    if (renderer != null && !nativeFrame) renderer.reset();
+                    java.util.function.Consumer<byte[]> send = bytes -> {
                         previewPending = false;
                         if (view != web || isDestroyed()) return;
                         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)) {
                             reply.postMessage(bytes == null ? new byte[0] : bytes);
                         }
+                    };
+                    long requestedAt = SystemClock.elapsedRealtime();
+                    monitor.requestFrame(bytes -> lifecycle.post(() -> {
+                        if (nativeFrame && SystemClock.elapsedRealtime() - requestedAt >= 4000) {
+                            send.accept(null);
+                            return;
+                        }
+                        if (nativeFrame && bytes != null && view == web && started && !isDestroyed()
+                            && request.length()>3 && renderer.prepare(request.substring(3))) {
+                            renderer.render(bytes, request.charAt(2)=='1', send);
+                        } else send.accept(bytes);
                     }));
                 });
         }
@@ -289,6 +313,10 @@ public final class MainActivity extends Activity {
     private void releaseScreen() {
         lifecycle.removeCallbacks(expire);
         monitor.visible(false);
+        if (bridge.renderer != null) {
+            bridge.renderer.close();
+            bridge.renderer=null;
+        }
         WebView old = web;
         web = null;
         if (old.getParent() instanceof FrameLayout parent) parent.removeView(old);

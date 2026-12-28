@@ -233,7 +233,24 @@ pub fn check_player(scene: &Scene<'_>, rgb: &[u8], jpeg: &mut [u8]) -> Result<()
                     None,
                 )?;
             }
+            let mut sample = vec![0; 256 * 144 * 4];
+            if player.meter(true, &mut sample)? {
+                return Err("received stale graded pixels".into());
+            }
             lab.wait()?;
+            if !player.meter(false, &mut sample)? {
+                return Err("graded readback unavailable".into());
+            }
+            let graded = scene.capture(&Settings {
+                flip: 0,
+                ..settings
+            })?;
+            for (p, pixel) in sample.as_chunks::<4>().0.iter().enumerate() {
+                let offset = ((p / 256 * 4 + 2) * 1024 + (p % 256 * 4 + 2)) * 4;
+                if pixel != &graded[offset..offset + 4] {
+                    return Err("meter differs from calibrated source".into());
+                }
+            }
         }
         let area = Viewport {
             x: 12,

@@ -200,10 +200,10 @@ function endMeasurement() {
     r.gaps.sort((a,b)=>a-b);
     const p95=r.gaps[Math.floor(.95*r.gaps.length)];
     $('metrics').textContent=[
-        r.profile.toUpperCase()+' · '+(gpu?'WebGL 2':'Canvas')+' · '+original.width+'×'+original.height,
+        r.profile.toUpperCase()+' · '+(r.native?'Rust · Vulkan':gpu?'WebGL 2':'Canvas')+' · '+original.width+'×'+original.height,
         (r.frames/seconds).toFixed(1)+' fps · интервал p95 '+(p95?p95.toFixed(1)+' мс':'—'),
-        'Ответ '+ms(r.transfer,r.received)+' · JPEG '+ms(r.decode,r.received),
-        'Отправка на экран '+ms(r.submit,r.frames),
+        r.native?'Камера и вывод '+ms(r.transfer,r.received):'Ответ '+ms(r.transfer,r.received)+' · JPEG '+ms(r.decode,r.received),
+        (r.native?'Обновление интерфейса ':'Отправка на экран ')+ms(r.submit,r.frames),
         'Графики '+r.meters+' раз · '+ms(r.scope,r.meters),
         'Суммарно на графики '+(r.scope/seconds).toFixed(2)+' мс/с'
     ].join('\n');
@@ -267,6 +267,15 @@ function adjustCutout(){
         const cuts=JSON.parse(Android.cutouts()).map(rect=>rect.map(n=>n/devicePixelRatio));
         const dock=$('dock');
         const radius=(Android.radius?.()||0)/devicePixelRatio;
+        // CSS order matches Android RoundedCorner. Only bend edges near the glass.
+        const corners=JSON.parse(Android.corners?.()||'[]');
+        const {left,top,right,bottom}=view.getBoundingClientRect();
+        const dx=innerWidth-right,dy=innerHeight-bottom;
+        const arcs=[[left,top],[dx,top],[dx,dy],[left,dy]].map(([x,y],i)=>{
+            const r=corners[i]==null?radius:corners[i]/devicePixelRatio;
+            return Math.max(0,r-Math.max(0,x,y)-2)+'px';
+        });
+        view.style.setProperty('--rec-corners',arcs.join(' '));
         document.body.style.setProperty('--curve',radius+'px');
         const buttons=[...dock.querySelectorAll('button')];
         for(const b of buttons){
@@ -393,6 +402,10 @@ let meterVersion=0;
 function repaint(force=false,newFrame=false) {
     if(original.width===1)return;
     if(force){meterVersion++;size();}
+    if(presenting){
+        if(!newFrame||force){nativeDue=0;guides();}
+        return;
+    }
     const look=studio?studio.look():locked?{...opt,limits:false,peak:false,zebra:false,false:false,key:false,overlay:false}:opt;
     if(gpu)gpu.render(original,look,reference,lut,viewZoom(),locked||studio ? .5 : cx,locked||studio ? .5 : cy,newFrame);
     else {
@@ -507,7 +520,7 @@ function feed(image,w,h) {
         original.width=w;original.height=h;
         if(compare) resetCompare();
     }
-    raw.drawImage(image,0,0,w,h);
+    if(image){presentNative(false);raw.drawImage(image,0,0,w,h);}
     frameTime=performance.now(); frames++;
     if(frameTime-fpsTime>=1000) {
         fps=Math.round(frames*1000/(frameTime-fpsTime));frames=0;fpsTime=frameTime;
@@ -591,18 +604,34 @@ action('zoom',()=>{
     $('zoom').lastChild.textContent=zoom+'×'; pressed('zoom',zoom!==1); repaint();
 });
 action('inspect',()=>{inspector=!inspector;pressed('inspect',inspector);guides();});
-action('freeze',()=>{
+action('freeze',async()=>{
     drag=afPoint=null;
     frozen=!frozen;pressed('freeze',frozen);
-    if(frozen){pauseLive();syncPreviewRate();repaint(true);}
+    if(frozen){
+        pauseLive();syncPreviewRate();
+        if(presenting){
+            const v=version;
+            let image;
+            try {image=await captureNative();}
+            catch(error){
+                if(v===version&&frozen){frozen=false;pressed('freeze',false);resumeLive();}
+                throw error;
+            }
+            if(!frozen||v!==version)return;
+            raw.drawImage(image,0,0);presentNative(false);
+        }
+        repaint(true);
+    }
     if(!frozen&&online)resumeLive();
     else {sourceBadge();localControls();}
     if(source==='file') frozen?video.pause():video.play().catch(e=>notify(e.message));
 });
-action('compare',()=>{
+action('compare',async()=>{
     if(compare) {resetCompare();guides();return;}
+    const v=version, image=presenting?await captureNative():original;
+    if(v!==version)return;
     compare=makeCanvas(original.width,original.height);
-    compare.getContext('2d').drawImage(original,0,0);
+    compare.getContext('2d').drawImage(image,0,0);
     divide=.5;$('split').hidden=false;pressed('compare',true);guides();
     notify('Слева зафиксирован исходный кадр. Перетащи границу');
 });
@@ -939,6 +968,8 @@ function connected(state) {
     online=state;
     previewPaused=false;
     if(!state){
+        if(canVulkan)Android.releasePreview();
+        presentNative(false);
         if(frozen){frozen=false;pressed('freeze',false);}
         fps=frames=0;
         studio?.update();
@@ -1032,6 +1063,39 @@ function resumeLive(){
 }
 // Use one outstanding JPEG per WebView. A late reply after a timeout must
 // never appear in a later camera session, so retire the channel on failure.
+const canVulkan=android&&Android.vulkan?.();
+let presenting=false, nativeDue=0;
+function presentNative(on) {
+    if(presenting===on)return;
+    presenting=on;
+    meterVersion++;
+    document.documentElement.classList.toggle('vulkan',on);
+    if(!on)nativeDue=0;
+}
+function previewRequest() {
+    if(!canVulkan||!gpu||!online||original.width<64||original.width%64||
+       reference||compare||inspector||recorder||pendingTake||opt.key||opt.lut)return 'frame';
+    const box=view.getBoundingClientRect();
+    const scale=devicePixelRatio, active=!locked;
+    const now=performance.now();
+    const meter=active&&!document.body.classList.contains('hideSide')&&now>=nativeDue;
+    if(meter) nativeDue=now+budget.meter;
+    return (meter?'vk1':'vk0')+[original.width,original.height,
+        Math.round(box.x*scale),Math.round(box.y*scale),Math.round(box.width*scale),Math.round(box.height*scale),
+        !opt.log?0:opt.curve==='resolve'?3:opt.curve==='linear'?2:1,
+        active&&opt.peak?+opt.sensitivity:0,+opt.peakColor,active&&opt.false?1:0,
+        active&&opt.zebra?+opt.threshold:101,active&&opt.limits&&opt.showWhite?+opt.white:101,
+        active&&opt.limits&&opt.showBlack?+opt.black:101,opt.flip?1:0,
+        Math.round(cx*65536),Math.round(cy*65536),viewZoom()===1?0:Math.round(65536/viewZoom())].join(',');
+}
+async function captureNative() {
+    const jpeg=Android.snapshot();
+    if(!jpeg)throw Error('Нет кадра');
+    const bitmap=new Image();
+    bitmap.src='data:image/jpeg;base64,'+jpeg;
+    await bitmap.decode();
+    return bitmap;
+}
 let previewPort=android&&window.JpegPreview, acceptPreview;
 if(previewPort)previewPort.onmessage=e=>acceptPreview?.(e.data);
 async function readLiveFrame(codec) {
@@ -1046,11 +1110,13 @@ async function readLiveFrame(codec) {
                 acceptPreview=null;
                 resolve(value);
             };
-            try {previewPort.postMessage('frame');}
+            try {previewPort.postMessage(previewRequest());}
             catch {acceptPreview?.();}
         });
         if(data instanceof ArrayBuffer) {
             if(!data.byteLength)return null;
+            if(canVulkan&&(data.byteLength===1||(data.byteLength===256*144*4&&new Uint8Array(data)[data.byteLength-1]===255)))
+                return {surface:true,pixels:data.byteLength>1?new Uint8Array(data):null};
             const end=data.byteLength-4;
             const n=end>=5?new DataView(data,end,4).getUint32(0,true):0;
             if(n>=5&&n<=end)return new Uint8Array(data,0,n);
@@ -1091,7 +1157,11 @@ async function stream(v) {
             }
             const received=sampleRun?performance.now():0;
             let img;
-            if(codec){
+            if(data.surface){
+                presentNative(true);
+                feed(null,original.width,original.height);
+                if(data.pixels&&!locked&&!document.body.classList.contains('hideSide'))displayMeters(histogram(data.pixels));
+            } else if(codec){
                 // Hand off ownership of the JPEG. VideoFrame is released after drawImage.
                 let decoder;
                 try {
@@ -1103,7 +1173,9 @@ async function stream(v) {
                     continue;
                 } finally {decoder?.close();}
             } else img=await createImageBitmap(data);
-            if(v===version&&epoch===liveEpoch&&!sleeping&&!frozen&&!studio?.review&&performance.now()-start<staleAfter) {
+            if(data.surface) {
+                if(sampleRun){sampleRun.native=true;sampleRun.transfer+=performance.now()-start;sampleRun.received++;}
+            } else if(v===version&&epoch===liveEpoch&&!sleeping&&!frozen&&!studio?.review&&performance.now()-start<staleAfter) {
                 if(sampleRun && received){
                     sampleRun.transfer+=received-start;
                     sampleRun.decode+=performance.now()-received;
@@ -1297,6 +1369,11 @@ async function save(blob,name) {
 }
 action('still',async()=>{
     if(original.width===1)throw Error('Нет кадра');
+    if(presenting){
+        const image=await captureNative(), still=makeCanvas(image.naturalWidth,image.naturalHeight);
+        still.getContext('2d').drawImage(image,0,0);
+        return save(await new Promise(resolve=>still.toBlob(resolve,'image/jpeg',.98)),filename('jpg'));
+    }
     const blob=await new Promise(resolve=>original.toBlob(resolve,'image/jpeg',.98));
     await save(blob,filename('jpg'));
 });
@@ -1357,6 +1434,11 @@ action('local',async()=>{
     if(frozen||waitingSince||original.width===1||!$('warning').hidden)throw Error('Нужен активный видеосигнал');
     const mime=['video/webm;codecs=vp8'+(wantMic?',opus':''),'video/webm','video/mp4'].find(m=>MediaRecorder.isTypeSupported(m));
     if(!mime)throw Error('Системный видеокодек недоступен');
+    if(presenting){
+        const v=version, image=await captureNative();
+        if(v!==version||frozen||sleeping||pendingTake||recorder)return;
+        raw.drawImage(image,0,0);
+    }
     const stream=pendingTake=original.captureStream(budget.fps);
     localControls();
     try {

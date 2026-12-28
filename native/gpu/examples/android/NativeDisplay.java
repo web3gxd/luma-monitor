@@ -18,6 +18,7 @@ final class NativeDisplay {
     static native void configure(int[] options);
     static native void waveform(long generation, byte[] grid, int[] rectangle, int hz);
     static native int updates();
+    static native int meter(int request, byte[] rgba);
 
     // Reuse a single writable direct buffer. Neither the array nor an RGB
     // bitmap is passed back to the JVM. Never share it with a concurrent writer.

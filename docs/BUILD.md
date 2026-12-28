@@ -5,6 +5,17 @@
 3. Run `./build.ps1` from the project root in PowerShell 7. Use `./build.ps1 -WindowsOnly` for Windows alone.
 4. Open `release/` to find the APK and Windows ZIP.
 
+## Pixel preview · Android ARM64
+
+```powershell
+.\build.ps1 -VulkanPreview
+python -B tests/packages.py --release release/0.6.0-preview.6 --vulkan-preview
+```
+
+This opt-in build writes both packages under `release/0.6.0-preview.6`. The Android launcher reads **LUMA Vulkan**. Its ID is `dev.luma.monitor.vulkan`, so it keeps a separate pairing and settings. The normal app remains installed. The APK uses a local test certificate. Keep it local.
+
+На ARM64 с Android 11 и новее доступен нативный видеовывод. Параметр сборки не меняет просмотр фотографий на Windows. Для возврата открой обычный LUMA Monitor. Тесты, ограничения и способ сравнить оба пути на одном телефоне описаны в [native/README.md](../native/README.md).
+
 ## Сборка
 
 Из корня этого репозитория в PowerShell 7 на Windows x64. Нужны JDK 17 с jpackage в PATH, Visual Studio Build Tools с C++ и Windows SDK. Понадобится Rust MSVC x64 (проверено на 1.98.1). Для APK нужны Android SDK 35 с заданным ANDROID_HOME, NDK 25.2.9519653 и стандартная библиотека `rustup target add aarch64-linux-android`. Сборка с ядром предназначена для ARM64. При первой сборке Gradle скачает зависимости.
