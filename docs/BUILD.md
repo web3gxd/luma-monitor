@@ -5,16 +5,22 @@
 3. Run `./build.ps1` from the project root in PowerShell 7. Use `./build.ps1 -WindowsOnly` for Windows alone.
 4. Open `release/` to find the APK and Windows ZIP.
 
-## Pixel preview · Android ARM64
+## Native preview · Windows x64 + Android ARM64
 
 ```powershell
 .\build.ps1 -VulkanPreview
-python -B tests/packages.py --release release/0.6.0-preview.6 --vulkan-preview
+python -B tests/packages.py --release release/0.6.0-preview.7 --vulkan-preview
 ```
 
-This opt-in build writes both packages under `release/0.6.0-preview.6`. The Android launcher reads **LUMA Vulkan**. Its ID is `dev.luma.monitor.vulkan`, so it keeps a separate pairing and settings. The normal app remains installed. The APK uses a local test certificate. Keep it local.
+This opt-in build writes both packages under `release/0.6.0-preview.7`. The Android launcher reads **LUMA Vulkan**. Its ID is `dev.luma.monitor.vulkan`, so it keeps a separate pairing and settings. The normal app remains installed. The APK uses a local test certificate. Keep it local.
 
-На ARM64 с Android 11 и новее доступен нативный видеовывод. Параметр сборки не меняет просмотр фотографий на Windows. Для возврата открой обычный LUMA Monitor. Тесты, ограничения и способ сравнить оба пути на одном телефоне описаны в [native/README.md](../native/README.md).
+На ARM64 с Android 11 и новее доступен нативный видеовывод. На Windows в этом комплекте появляется app/viewfinder.exe. Чистый видеовывод для подключённой Sony открывается по кнопке с замком «Блокировка касаний». Для выхода нажми Escape, Tab или щёлкни в кадре. Просмотр фотографий остаётся в прежнем окне. Для сравнения нужны Python с psutil, Playwright, Pillow, установленный Chrome и IPv4 отдельного локального виртуального адаптера.
+
+```powershell
+python -B tests/native_desktop.py --bind <IPv4> --release release/0.6.0-preview.7
+```
+
+Для возврата открой обычный LUMA Monitor. Тесты, ограничения и способ сравнить оба пути на одном телефоне описаны в [native/README.md](../native/README.md).
 
 ## Сборка
 

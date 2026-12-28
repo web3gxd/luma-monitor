@@ -23,15 +23,57 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
     private final Handler owner;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final byte[] sample = new byte[256*144*4];
-    private final int[] options = new int[11];
+    private final byte[] histogram = new byte[4096];
+    private final int[] options = new int[11], cubeOptions = new int[12];
+    volatile String cube;
+    private String appliedCube;
     private volatile long generation;
     private volatile boolean failed;
     private boolean ready, closed;
+    private volatile long epoch;
+    private int fps=30;
+    void interrupt() { epoch++; }
+
+    // Only one JPEG in flight. Paint each frame immediately and acknowledge
+    // the group once. Meter requests and settings changes remain single-frame.
+    void request(Monitor monitor, int mode, Consumer<byte[]> reply) {
+        int count=mode>=3 && mode<=8 ? mode-1 : 1;
+        pump(monitor, count, count==1?mode:0, epoch, android.os.SystemClock.uptimeMillis(), 0, reply);
+    }
+
+    private void pump(Monitor monitor, int count, int meter, long sequence, long start,
+                      int done, Consumer<byte[]> reply) {
+        if (closed || !ready || previous==null || sequence!=epoch || failed) {
+            reply.accept(done==0 ? null : new byte[]{(byte)done});
+            return;
+        }
+        monitor.requestSurface(slot, frame -> ui.post(() -> {
+            if (frame==null || closed || sequence!=epoch || android.os.SystemClock.uptimeMillis()-start>=4000) {
+                reply.accept(done==0 ? null : new byte[]{(byte)done});
+                return;
+            }
+            render(frame, meter, data -> {
+                if (data!=DRAWN || count==1) {
+                    reply.accept(data);
+                    return;
+                }
+                int shown=done+1;
+                long due=start+(shown*1000L+fps/2)/fps;
+                if (shown>=count || sequence!=epoch || due<android.os.SystemClock.uptimeMillis()-8) {
+                    reply.accept(new byte[]{(byte)shown});
+                } else {
+                    ui.postAtTime(()->pump(monitor,count,0,sequence,start,shown,reply),due);
+                }
+            });
+        }));
+    }
     private int inputWidth, inputHeight;
     private String previous;
     private long attached;
     private boolean running;
     private ByteBuffer buffer;
+    private final Monitor.SurfaceFrame slot = new Monitor.SurfaceFrame();
+    private boolean configure;
     private byte[] calibration;
     private int misses;
 
@@ -70,10 +112,12 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
     private void stop() {
         if (running) NativeDisplay.stop();
         running = false;
+        appliedCube = null;
         attached = 0;
     }
 
     void reset() {
+        interrupt();
         if (closed || getVisibility() == GONE) return;
         setVisibility(GONE);
         previous = null;
@@ -101,9 +145,11 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
     // One control string per settings change. Native window uses the camera's resolution.
     boolean prepare(String config) {
         if (failed || closed || config == null || config.length()>160) return false;
+        if (config.isEmpty()) return previous != null && ready;
         if (!config.equals(previous)) {
+            configure = true;
             String[] fields = config.split(",");
-            if (fields.length!=17) return false;
+            if (fields.length!=19) return false;
             try {
                 int w=Integer.parseInt(fields[0]), h=Integer.parseInt(fields[1]);
                 if (w<64 || w>4096 || w%64!=0 || h<1 || h>4096) return false;
@@ -111,6 +157,9 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
                 int width=Integer.parseInt(fields[4]), height=Integer.parseInt(fields[5]);
                 if(width<1 || height<1 || width>8192 || height>8192) return false;
                 for(int i=0;i<options.length;i++) options[i]=Integer.parseInt(fields[i+6]);
+                cubeOptions[11]=Integer.parseInt(fields[17]);
+                fps=Integer.parseInt(fields[18]);
+                if (fps!=18 && fps!=25 && fps!=30) return false;
                 if(inputWidth!=w || inputHeight!=h) {
                     reset();
                     ready=false;
@@ -140,7 +189,12 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
         return Base64.encodeToString(jpeg,Base64.NO_WRAP);
     }
 
-    void render(byte[] packet, boolean meter, Consumer<byte[]> reply) {
+    private void render(Monitor.SurfaceFrame frame, int meter, Consumer<byte[]> reply) {
+        if (!ready || closed || previous == null) {
+            reply.accept(null);
+            return;
+        }
+        byte[] packet = frame.packet;
         long id=generation;
         Surface window=getHolder().getSurface();
         int w=inputWidth, h=inputHeight;
@@ -148,8 +202,13 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
             byte[] answer=packet;
             try {
                 if (generation==id && window.isValid()) {
+                    String imported = cube;
+                    if (running && imported != appliedCube) stop();
                     if(!running) {
-                        NativeDisplay.start(w,h,calibration());
+                        if (imported == null) NativeDisplay.start(w,h,calibration());
+                        else NativeDisplay.startCube(w,h,calibration(),imported);
+                        appliedCube=imported;
+                        configure=true;
                         running=true;
                     }
                     if(attached!=id) {
@@ -157,20 +216,34 @@ final class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback 
                         NativeDisplay.attach(id,window,w,h);
                         attached=id;
                     }
-                    NativeDisplay.configure(options);
-                    int n=packet.length;
-                    int count=(packet[n-4]&255)|((packet[n-3]&255)<<8)|((packet[n-2]&255)<<16)|(packet[n-1]<<24);
-                    int result;
-                    synchronized(this) {
-                        if(buffer==null || buffer.capacity()<count) buffer=ByteBuffer.allocateDirect(n);
-                        buffer.clear();
-                        buffer.put(packet,0,count);
-                        buffer.flip();
-                        result=NativeDisplay.draw(id,buffer);
+                    if (configure) {
+                        if (imported == null) NativeDisplay.configure(options);
+                        else {
+                            System.arraycopy(options,0,cubeOptions,0,options.length);
+                            NativeDisplay.configure(cubeOptions);
+                        }
+                        configure = false;
                     }
-                    if(result==NativeDisplay.PRESENTED) {
+                    ByteBuffer next = frame.storage;
+                    if (packet != null) {
+                        int n=packet.length;
+                        int count=(packet[n-4]&255)|((packet[n-3]&255)<<8)|((packet[n-2]&255)<<16)|(packet[n-1]<<24);
+                        next = frame.writable(n);
+                        next.put(packet,0,count);
+                        next.flip();
+                    }
+                    int result = NativeDisplay.draw(id,next);
+                    if (result == NativeDisplay.PRESENTED) {
+                        synchronized (this) {
+                            frame.storage = buffer;
+                            buffer = next;
+                        }
                         misses=0;
-                        answer=NativeDisplay.meter(meter?1:0,sample)==1?sample:DRAWN;
+                        int kind=NativeDisplay.meter(meter,sample);
+                        if (kind==2) {
+                            System.arraycopy(sample,0,histogram,0,histogram.length);
+                            answer=histogram;
+                        } else answer=kind==1?sample:DRAWN;
                     } else if(++misses>=3 || result==NativeDisplay.REBIND) {
                         failed=true;
                     }

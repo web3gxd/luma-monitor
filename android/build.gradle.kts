@@ -19,12 +19,12 @@ android {
         if (preview) {
             require(surface)
             applicationIdSuffix = ".vulkan"
-            versionNameSuffix = "-preview.6"
+            versionNameSuffix = "-preview.7"
         }
         manifestPlaceholders["appLabel"] = if (preview) "LUMA Vulkan" else "LUMA Monitor"
         minSdk = 28
         targetSdk = 35
-        versionCode = 6
+        versionCode = if (preview) 7 else 6
         versionName = "0.6.0"
     }
 

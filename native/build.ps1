@@ -28,6 +28,7 @@ try {
     if ($Test) { Invoke-MonitorCargo test --release }
     Invoke-MonitorCargo build --release
     $build = New-Item -ItemType Directory -Force -Path "$root\build\native"
+    if ($Gpu -and $WindowsOnly) { Invoke-MonitorCargo build --release --example viewfinder }
     if (!$Gpu) {
         Copy-Item -LiteralPath "$PSScriptRoot\target\release\luma_core.dll" -Destination $build
     }

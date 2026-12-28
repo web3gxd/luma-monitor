@@ -28,7 +28,7 @@ Write-Host "JDK: $jdk"
 $build = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\build"
 $release = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\release"
 if ($VulkanPreview -and !$release.LinkType) {
-    $release = New-Item -ItemType Directory -Force -Path "$release\0.6.0-preview.6"
+    $release = New-Item -ItemType Directory -Force -Path "$release\0.6.0-preview.7"
 }
 if ($build.LinkType -or $release.LinkType) { throw 'Expected local build and release directories.' }
 $stage = (New-Item -ItemType Directory -Path "$build\package-$([guid]::NewGuid())").FullName
@@ -39,6 +39,10 @@ $bundle = (New-Item -ItemType Directory -Path "$stage\input").FullName
 Copy-Item -LiteralPath "$build\native\lumawia.dll" -Destination $bundle
 & "$PSScriptRoot\native\build.ps1" -WindowsOnly:$WindowsOnly
 Copy-Item -LiteralPath "$build\native\luma_core.dll" -Destination $bundle
+if ($VulkanPreview) {
+    & "$PSScriptRoot\native\build.ps1" -Gpu -WindowsOnly
+    Copy-Item -LiteralPath "$PSScriptRoot\native\gpu\target\release\examples\viewfinder.exe" -Destination $bundle
+}
 $sources = Get-ChildItem -LiteralPath "$PSScriptRoot\shared", "$PSScriptRoot\windows\dev" -Recurse -File -Filter '*.java'
 & "$jdk\bin\javac.exe" --release 17 -encoding UTF-8 -d $classes $sources.FullName
 if ($LASTEXITCODE) { throw "javac failed ($LASTEXITCODE)" }

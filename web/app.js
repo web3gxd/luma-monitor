@@ -403,7 +403,7 @@ function repaint(force=false,newFrame=false) {
     if(original.width===1)return;
     if(force){meterVersion++;size();}
     if(presenting){
-        if(!newFrame||force){nativeDue=0;guides();}
+        if(!newFrame||force){interruptPreview();guides();}
         return;
     }
     const look=studio?studio.look():locked?{...opt,limits:false,peak:false,zebra:false,false:false,key:false,overlay:false}:opt;
@@ -578,11 +578,36 @@ function toggleSide(hide) {
 }
 action('side',()=>toggleSide(!document.body.classList.contains('hideSide')));
 action('full',async()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen());
+let desktopView=false;
+async function cleanWindow() {
+    const v=version;
+    desktopView=true;liveEpoch++;
+    clearTimeout(signalTimer);
+    const profile=!opt.log?0:opt.curve==='resolve'?3:opt.curve==='linear'?2:1;
+    let shown=false;
+    try {
+        const response=await request(['view',original.width,original.height,profile,+opt.flip,budget.fps].join(':'));
+        shown=response.native;
+    } catch { /* Continue on the current WebGL canvas. */ }
+    finally {
+        desktopView=false;
+        if(v===version&&online){
+            if(shown&&locked)setLock(false);
+            visibility();
+            resumeLive();
+        }
+        resumeFrames();
+    }
+}
 function setLock(state) {
+    if(!state&&desktopView)request('endView').catch(()=>{});
     locked=state;document.body.classList.toggle('clean',state);
     $('unlock').hidden=!locked||mobile;
     if(state){$('toast').hidden=true;drag=afPoint=null;}
     repaint(true);
+    if(state&&!android&&ticket&&online&&!desktopView&&!studio&&!frozen&&!recorder&&!pendingTake&&
+       !opt.lut&&!reference&&!compare&&+opt.desqueeze===1&&original.width>=64&&original.width%64===0)
+        cleanWindow();
 }
 action('lock',()=>setLock(true));action('unlock',()=>setLock(false));
 // The Android activity backgrounds the task only when there is nothing to dismiss.
@@ -743,10 +768,17 @@ if(mobile) {
 }
 
 
+let nativeLut=false;
+function importLook(text) {
+    lut=parseCube(text);
+    nativeLut=false;
+    // Keep large files on the existing path to bound peak bridge memory.
+    if(canVulkan)try{nativeLut=Android.importCube(text.length<=2097152?text:'');}catch{}
+}
 function loadLut() {
     pick('*/*',async f=>{
         if(f.size>16*1024*1024)throw Error('Размер .cube больше 16 МБ');
-        lut=parseCube(await f.text());
+        importLook(await f.text());
         $('useLut').checked=true;
         $('loadLut').lastChild.textContent=f.name.slice(0,32)+' · '+lut.n+'³';
         refreshOptions();
@@ -1016,7 +1048,7 @@ async function changeSource(mode) {
 const staleAfter=4000;
 function watchSignal() {
     clearTimeout(signalTimer);
-    if(!online||sleeping||frozen||studio?.review)return;
+    if(!online||sleeping||frozen||studio?.review||desktopView)return;
     const remaining=staleAfter-(performance.now()-(waitingSince||frameTime));
     if(remaining>0)signalTimer=setTimeout(watchSignal,Math.ceil(remaining));
     else hint('Нет свежего кадра · Проверь режим Sony');
@@ -1042,6 +1074,7 @@ async function poll(v) {
 }
 let wakeFrames=null, previewPaused=false;
 function pauseLive(){
+    if(presenting)interruptPreview();
     if(!online||source!=='wifi'||previewPaused)return;
     previewPaused=true;
     request('pausePreview').catch(()=>{});
@@ -1064,29 +1097,47 @@ function resumeLive(){
 // Use one outstanding JPEG per WebView. A late reply after a timeout must
 // never appear in a later camera session, so retire the channel on failure.
 const canVulkan=android&&Android.vulkan?.();
-let presenting=false, nativeDue=0;
+let presenting=false, nativeDue=0, nativeConfig='';
 function presentNative(on) {
     if(presenting===on)return;
     presenting=on;
     meterVersion++;
     document.documentElement.classList.toggle('vulkan',on);
-    if(!on)nativeDue=0;
+    if(!on){nativeDue=0;nativeConfig='';}
+}
+function interruptPreview(){
+    nativeConfig='';
+    nativeDue=0;
+    Android.interruptPreview?.();
+}
+function histogramOnly(){
+    return mobile&&['rgb','hist'].includes($('plot').value);
 }
 function previewRequest() {
     if(!canVulkan||!gpu||!online||original.width<64||original.width%64||
-       reference||compare||inspector||recorder||pendingTake||opt.key||opt.lut)return 'frame';
-    const box=view.getBoundingClientRect();
-    const scale=devicePixelRatio, active=!locked;
-    const now=performance.now();
-    const meter=active&&!document.body.classList.contains('hideSide')&&now>=nativeDue;
-    if(meter) nativeDue=now+budget.meter;
-    return (meter?'vk1':'vk0')+[original.width,original.height,
+       reference||compare||inspector||recorder||pendingTake||opt.key||(opt.lut&&!nativeLut))return 'frame';
+    const active=!locked, now=performance.now();
+    const scopes=active&&!document.body.classList.contains('hideSide');
+    const meter=scopes&&now>=nativeDue;
+    if(meter)nativeDue=now+budget.meter;
+    const command=!meter?'vk0':histogramOnly()?'vk2':'vk1';
+    if(presenting&&nativeConfig){
+        if(!sampleRun&&!meter){
+            const max=Math.min(6,Math.floor(budget.fps/5));
+            const count=scopes?Math.min(max,Math.floor((nativeDue-now)*budget.fps/1000+.5)):max;
+            if(count>=2)return 'vk'+(count+1);
+        }
+        return command;
+    }
+    const box=view.getBoundingClientRect(), scale=devicePixelRatio;
+    nativeConfig=[original.width,original.height,
         Math.round(box.x*scale),Math.round(box.y*scale),Math.round(box.width*scale),Math.round(box.height*scale),
         !opt.log?0:opt.curve==='resolve'?3:opt.curve==='linear'?2:1,
         active&&opt.peak?+opt.sensitivity:0,+opt.peakColor,active&&opt.false?1:0,
         active&&opt.zebra?+opt.threshold:101,active&&opt.limits&&opt.showWhite?+opt.white:101,
         active&&opt.limits&&opt.showBlack?+opt.black:101,opt.flip?1:0,
-        Math.round(cx*65536),Math.round(cy*65536),viewZoom()===1?0:Math.round(65536/viewZoom())].join(',');
+        Math.round(cx*65536),Math.round(cy*65536),viewZoom()===1?0:Math.round(65536/viewZoom()),opt.lut?+opt.amount:0,budget.fps].join(',');
+    return command+nativeConfig;
 }
 async function captureNative() {
     const jpeg=Android.snapshot();
@@ -1115,8 +1166,13 @@ async function readLiveFrame(codec) {
         });
         if(data instanceof ArrayBuffer) {
             if(!data.byteLength)return null;
-            if(canVulkan&&(data.byteLength===1||(data.byteLength===256*144*4&&new Uint8Array(data)[data.byteLength-1]===255)))
-                return {surface:true,pixels:data.byteLength>1?new Uint8Array(data):null};
+            if(canVulkan&&data.byteLength===4096&&new DataView(data).getUint32(0,true)<=36864) {
+                const bins=new Uint32Array(data);
+                return {surface:true,hist:[0,1,2,3].map(i=>bins.subarray(i*256,(i+1)*256))};
+            }
+            if(canVulkan&&data.byteLength===1)return {surface:true,count:new Uint8Array(data)[0]};
+            if(canVulkan&&data.byteLength===256*144*4&&new Uint8Array(data)[data.byteLength-1]===255)
+                return {surface:true,pixels:new Uint8Array(data)};
             const end=data.byteLength-4;
             const n=end>=5?new DataView(data,end,4).getUint32(0,true):0;
             if(n>=5&&n<=end)return new Uint8Array(data,0,n);
@@ -1135,6 +1191,10 @@ async function stream(v) {
     watchSignal();
     while(v===version&&online) {
         const start=performance.now();
+        if(desktopView) {
+            await new Promise(r=>{wakeFrames=r;});
+            continue;
+        }
         if(sleeping||frozen||studio?.review) {
             clearTimeout(signalTimer);
             // A Sony HTTP stream pushes JPEGs even when we stop pulling them.
@@ -1159,8 +1219,12 @@ async function stream(v) {
             let img;
             if(data.surface){
                 presentNative(true);
+                frames+=(data.count||1)-1;
                 feed(null,original.width,original.height);
-                if(data.pixels&&!locked&&!document.body.classList.contains('hideSide'))displayMeters(histogram(data.pixels));
+                if(!locked&&!document.body.classList.contains('hideSide')){
+                    if(data.hist&&histogramOnly())displayMeters(data);
+                    else if(data.pixels)displayMeters(histogram(data.pixels));
+                }
             } else if(codec){
                 // Hand off ownership of the JPEG. VideoFrame is released after drawImage.
                 let decoder;
@@ -1186,7 +1250,7 @@ async function stream(v) {
             bad=empty=decodeErrors=0;
             // Compensate timer jitter without queuing frames after a stall.
             const interval=1000/budget.fps;
-            next=Math.max(next,start-interval*.25)+interval;
+            next=Math.max(next,start-interval*.25)+interval*(data.count||1);
             const delay=next-performance.now();
             if(delay>1)await new Promise(r=>setTimeout(r,delay));
         }catch(e){
@@ -1492,6 +1556,7 @@ action('local',async()=>{
 });
 let resumeFile=false;
 function visibility(){
+    if(desktopView)return;
     const pause=document.hidden && (android||!recorder);
     if(pause===sleeping)return;
     sleeping=pause;
@@ -1524,7 +1589,7 @@ window.addEventListener('pagehide',()=>{
 document.addEventListener('keydown',e=>{
     if(studio)return;
     if(dialog.open||e.repeat||e.ctrlKey||e.altKey||e.metaKey||e.target.matches('input,select'))return;
-    if(e.key==='Escape'){setLock(false);return;}
+    if(e.key==='Escape'||desktopView&&['Tab',' '].includes(e.key)){e.preventDefault();setLock(false);return;}
     if(locked)return;
     const id={z:'zebra',p:'peak',g:'grid',f:'false',l:'lut',x:'compare',i:'inspect',v:'side','1':'zoom',' ':'freeze'}[e.key.toLowerCase()];
     if(id){e.preventDefault();$(id).click();}

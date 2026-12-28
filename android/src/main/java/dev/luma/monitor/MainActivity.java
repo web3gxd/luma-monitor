@@ -158,17 +158,12 @@ public final class MainActivity extends Activity {
                             reply.postMessage(bytes == null ? new byte[0] : bytes);
                         }
                     };
-                    long requestedAt = SystemClock.elapsedRealtime();
-                    monitor.requestFrame(bytes -> lifecycle.post(() -> {
-                        if (nativeFrame && SystemClock.elapsedRealtime() - requestedAt >= 4000) {
-                            send.accept(null);
-                            return;
-                        }
-                        if (nativeFrame && bytes != null && view == web && started && !isDestroyed()
-                            && request.length()>3 && renderer.prepare(request.substring(3))) {
-                            renderer.render(bytes, request.charAt(2)=='1', send);
-                        } else send.accept(bytes);
-                    }));
+                    if (!nativeFrame || request.length()<3 || !renderer.prepare(request.substring(3))) {
+                        monitor.requestFrame(bytes -> lifecycle.post(() -> send.accept(bytes)));
+                        return;
+                    }
+                    if (started) renderer.request(monitor,request.charAt(2)-'0',send);
+                    else send.accept(null);
                 });
         }
         setContentView(screen);
@@ -266,6 +261,7 @@ public final class MainActivity extends Activity {
         super.onStop();
         started = false;
         if (web == null) return;
+        if (bridge.renderer != null) bridge.renderer.interrupt();
         monitor.visible(false);
         expireAt = SystemClock.elapsedRealtime() + GRACE_MS;
         lifecycle.postDelayed(expire, GRACE_MS);

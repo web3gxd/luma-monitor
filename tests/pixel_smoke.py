@@ -63,6 +63,24 @@ def build(work, usb, recovery, native=False, surface=False):
         @JavascriptInterface public String collections() {
             return android.os.Debug.getRuntimeStat("art.gc.gc-count");
         }""")
+    if surface:
+        replace(JAVA / "VulkanPreview.java", "    private boolean running;", """
+    private boolean running;
+    final long[] draws=new long[4096];
+    volatile int count;
+    synchronized String takeTimes() {
+        String result=java.util.Arrays.toString(java.util.Arrays.copyOf(draws,count));
+        count=0;
+        return result;
+    }""")
+        replace(JAVA / "VulkanPreview.java", "                        misses=0;", """
+                        synchronized(this) {
+                            if(count<draws.length)draws[count++]=System.nanoTime()/1000;
+                        }
+                        misses=0;""")
+        replace(JAVA / "AndroidBridge.java", "    private boolean written;", """
+    private boolean written;
+    @JavascriptInterface public String drawTimes(){return renderer.takeTimes();}""")
     if recovery:
         replace(JAVA / "MainActivity.java", "private WebView web;", """private WebView web;
             void stopTestRenderer(int delay) {
@@ -362,6 +380,9 @@ class Pixel:
         step("setLock(false);$('crop').checked=false;refreshOptions()", "presenting&&shown>0")
         for plot in ("hist","rgb","vector","parade","wave"):
             step(f"$('plot').value='{plot}';refreshOptions();shown=0","presenting&&shown>0")
+        step("importLook('LUT_3D_SIZE 2\\n'+'1 0 0\\n'.repeat(8));$('useLut').checked=true;$('amount').value=100;refreshOptions();shown=0",
+             "nativeLut&&presenting&&shown>1")
+        step("$('useLut').checked=false;refreshOptions();shown=0", "presenting&&shown>0")
         step("$('freeze').click()", "frozen&&!presenting&&!acceptPreview")
         step("$('freeze').click()", "!frozen&&presenting")
         step("$('compare').click()", "!!compare&&!presenting")
@@ -473,12 +494,13 @@ class Pixel:
             duration_ms: """ + str(1000 * seconds), encoding="ascii")
         self.adb("push", str(work / "power.cfg"), config)
         try:
-            allocated, gc = self.js("times=[];binary=fetched=shown=0;[+Android.allocated(),+Android.collections()]")
+            allocated, gc = self.js("if(presenting)Android.drawTimes();times=[];binary=fetched=shown=0;[+Android.allocated(),+Android.collections()]")
             t0, c0 = self.cpu()
             self.shell("perfetto --txt -c " + config + " -o " + trace, seconds+20)
             t1, c1 = self.cpu()
             times, graphs, binary, fetched, after, end_gc = self.js(
                 "[times,shown,binary,fetched,+Android.allocated(),+Android.collections()]")
+            native_times=self.js("presenting?JSON.parse(Android.drawTimes()):null")
             self.adb("pull", trace, str(work / "power.pb"))
         finally:
             self.shell("rm -f " + config + " " + trace)
@@ -488,6 +510,10 @@ class Pixel:
         # A decoder failure can silently force fetch even if the native port still exists.
         delivered, unexpected = (binary, fetched) if direct else (fetched, binary)
         assert unexpected == 0 and abs(delivered-len(times)) <= 2, (binary, fetched, len(times))
+        if native_times is not None:
+            assert len(native_times)>=len(times)-2
+            # Use actual draw completions, never extrapolate from grouped acknowledgements.
+            times=[t/1000 for t in native_times]
         gaps = sorted(y-x for x, y in zip(times, times[1:]))
         print(json.dumps(dict(profile=profile, route="binary" if direct else "fetch", frames=len(times), graphs=graphs,
                               fps=round(1000*len(gaps)/(times[-1]-times[0]), 2), p95_ms=round(gaps[int(.95*len(gaps))], 2),

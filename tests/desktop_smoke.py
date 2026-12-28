@@ -16,7 +16,7 @@ from web_smoke import displayed_image
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "release/LUMA Monitor/LUMA Monitor.exe"
+EXE = Path(os.environ.get("LUMA_RELEASE", ROOT / "release")) / "LUMA Monitor/LUMA Monitor.exe"
 
 
 class Fixture(socketserver.ThreadingTCPServer):

@@ -11,6 +11,7 @@ final class NativeDisplay {
     private NativeDisplay() {}
 
     static native void start(int width, int height, byte[] calibration);
+    static native void startCube(int width, int height, byte[] calibration, String text);
     static native void stop();
     static native void attach(long generation, Surface surface, int width, int height);
     static native void resize(long generation, int width, int height);

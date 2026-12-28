@@ -34,7 +34,7 @@ pub struct Player {
     upload: Upload,
     view: TextureView,
     spare: Option<Buffer>,
-    sample: Option<(Buffer, std::sync::mpsc::Receiver<bool>)>,
+    sample: Option<(Buffer, std::sync::mpsc::Receiver<bool>, u8)>,
 }
 
 impl Player {
@@ -99,28 +99,39 @@ impl Player {
 
     /// One pending read at most. A slow GPU never stalls live presentation.
     pub fn meter(&mut self, request: bool, out: &mut [u8]) -> Result<bool> {
+        Ok(self.read_meter(u8::from(request), out)? == 1)
+    }
+
+    /// 0 polls, 1 samples graded pixels, 2 returns just RGBY bins.
+    /// The completed request may differ from the new one on a scope switch.
+    pub fn read_meter(&mut self, request: u8, out: &mut [u8]) -> Result<u8> {
         use std::sync::mpsc::{TryRecvError, channel};
         const BYTES: usize = 256 * 144 * 4;
-        if out.len() != BYTES {
+        if out.len() != BYTES || request > 2 {
             return Err("unexpected meter buffer".into());
         }
-        let mut ready = false;
-        if let Some((buf, rx)) = &self.sample {
+        let mut ready = 0;
+        if let Some((buf, rx, kind)) = &self.sample {
             self.device.poll(PollType::Poll)?;
             match rx.try_recv() {
                 Ok(true) => {
-                    out.copy_from_slice(&buf.get_mapped_range(..)?);
+                    let bytes = if *kind == 2 {
+                        crate::scopes::HIST_BINS * 4
+                    } else {
+                        BYTES
+                    };
+                    out[..bytes].copy_from_slice(&buf.get_mapped_range(..bytes as u64)?);
                     buf.unmap();
-                    ready = true;
+                    ready = *kind;
                 }
-                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Empty) => return Ok(0),
                 _ => return Err("meter read failed".into()),
             }
         }
-        if let Some((b, _)) = self.sample.take() {
+        if let Some((b, _, _)) = self.sample.take() {
             self.spare = Some(b);
         }
-        if request {
+        if request != 0 {
             let buffer = self.spare.take().unwrap_or_else(|| {
                 self.device.create_buffer(&BufferDescriptor {
                     label: Some("mobile metering"),
@@ -130,13 +141,22 @@ impl Player {
                 })
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
-            self.monitor.scopes.sample(&mut enc, &buffer);
+            let bytes = if request == 2 {
+                let scopes = &self.monitor.scopes;
+                scopes.encode(&mut enc, false);
+                let bytes = (crate::scopes::HIST_BINS * 4) as u64;
+                enc.copy_buffer_to_buffer(scopes.buffer(), 0, &buffer, 0, bytes);
+                bytes
+            } else {
+                self.monitor.scopes.sample(&mut enc, &buffer);
+                BYTES as u64
+            };
             self.queue.submit([enc.finish()]);
             let (tx, rx) = channel();
-            buffer.map_async(MapMode::Read, .., move |r| {
+            buffer.map_async(MapMode::Read, ..bytes, move |r| {
                 let _ = tx.send(r.is_ok());
             });
-            self.sample = Some((buffer, rx));
+            self.sample = Some((buffer, rx, request));
         }
         Ok(ready)
     }

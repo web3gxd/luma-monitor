@@ -32,6 +32,7 @@ final class NativeCore {
     static native long open(String host, int port, long guidHigh, long guidLow) throws IOException;
     static native byte[] exchange(long id, int opcode, byte[] output, int[] params,
             int grace, byte[] reuse, int[] status) throws IOException;
+    static native int receivePreview(long id, java.nio.ByteBuffer target);
     static native int receivePhoto(long id, java.nio.ByteBuffer target);
     static native int closed(long id);
     static native void close(long id);

@@ -6,7 +6,7 @@ use jni::{
     Env, EnvUnowned,
     errors::ThrowRuntimeExAndDefault,
     jni_str,
-    objects::{JByteArray, JByteBuffer, JClass, JIntArray, JObject},
+    objects::{JByteArray, JByteBuffer, JClass, JIntArray, JObject, JString},
     strings::JNIString,
     sys::{JNIEnv, jobject},
 };
@@ -90,7 +90,33 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_start<'a>(
     height: i32,
     table: JByteArray<'a>,
 ) {
+    start(scope, width, height, table, None);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_startCube<'a>(
+    scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    width: i32,
+    height: i32,
+    table: JByteArray<'a>,
+    text: JString<'a>,
+) {
+    start(scope, width, height, table, Some(text));
+}
+
+fn start<'a>(
+    scope: EnvUnowned<'a>,
+    width: i32,
+    height: i32,
+    table: JByteArray<'a>,
+    text: Option<JString<'a>>,
+) {
     invoke(scope, |env| {
+        let cube = match text {
+            Some(data) => Some(luma_render::cube::Cube::parse(&data.try_to_string(env)?)?),
+            None => None,
+        };
         if table.len(env)? != 33 * 33 * 33 * 3 || DISPLAY.with_borrow(|d| d.is_some()) {
             return Err("invalid calibration or duplicate start".into());
         }
@@ -113,7 +139,7 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_start<'a>(
             &queue,
             [width.try_into()?, height.try_into()?],
             &rgb,
-            None,
+            cube.as_ref(),
         )?;
         DISPLAY.set(Some(Display {
             attached: None,
@@ -226,6 +252,12 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_configure<'a>(
             match options.len(env)? {
                 8 => (),
                 11 => options.get_region(env, 8, &mut crop)?,
+                12 => {
+                    options.get_region(env, 8, &mut crop)?;
+                    let mut amount = [0];
+                    options.get_region(env, 11, &mut amount)?;
+                    d.player.set_amount(amount[0].try_into()?)?;
+                }
                 _ => return Err("invalid settings".into()),
             }
             d.player.crop(crop.map(|v| v as u32))?;
@@ -346,11 +378,14 @@ pub extern "system" fn Java_dev_luma_monitor_NativeDisplay_meter<'a>(
     invoke(scope, |env| {
         display(|d| {
             d.pixels.resize(256 * 144 * 4, 0);
-            if d.player.meter(request != 0, &mut d.pixels)? {
-                out.set_region(env, 0, bytemuck::cast_slice(&d.pixels))?;
-                return Ok(1);
-            }
-            Ok(0)
+            let kind = d.player.read_meter(request.try_into()?, &mut d.pixels)?;
+            let len = match kind {
+                1 => d.pixels.len(),
+                2 => luma_render::scopes::HIST_BINS * 4,
+                _ => return Ok(0),
+            };
+            out.set_region(env, 0, bytemuck::cast_slice(&d.pixels[..len]))?;
+            Ok(i32::from(kind))
         })
     })
 }

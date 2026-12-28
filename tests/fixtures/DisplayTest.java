@@ -58,6 +58,28 @@ public final class DisplayTest {
         throw new AssertionError("Meter timed out");
     }
 
+    private static void checkBins(byte[] rgba) throws InterruptedException {
+        byte[] bins=new byte[4096];
+        check(meter(2,bins)==0,"Reused stale histogram");
+        for (int attempts=0;attempts<200;attempts++) {
+            if(meter(0,bins)==2) {
+                int[] expected=new int[1024];
+                for(int p=0;p<rgba.length;p+=4) {
+                    int r=rgba[p]&255,g=rgba[p+1]&255,b=rgba[p+2]&255;
+                    expected[r]++;
+                    expected[256+g]++;
+                    expected[512+b]++;
+                    expected[768+((13933*r+46871*g+4732*b+32768)>>16)]++;
+                }
+                ByteBuffer result=ByteBuffer.wrap(bins).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                for(int n:expected)check(result.getInt()==n,"Wrong graded histogram");
+                return;
+            }
+            Thread.sleep(2);
+        }
+        throw new AssertionError("Histogram timed out");
+    }
+
     private static void cycle(long generation, int w, int h, ByteBuffer jpeg, byte[] rgba)
             throws Exception {
         try (ImageReader sink = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)) {
@@ -79,6 +101,7 @@ public final class DisplayTest {
                     try (Image image = receive(sink)) {
                         codes[i] = checksum(image, w, h, i == 0 && w == 1024 && h == 576 ? rgba : null);
                         byte[] sample=readMeter();
+                        checkBins(sample);
                         if(i==1) graded=sample;
                         else if(i==2) check(java.util.Arrays.equals(sample,graded),"Peaking leaked into meter");
                         else {
@@ -141,7 +164,25 @@ public final class DisplayTest {
                 stop();
             }
         }
+        startCube(1024,576,table,"LUT_3D_SIZE 2\n"+"1 0 0\n".repeat(8));
+        try (ImageReader sink=ImageReader.newInstance(1024,576,PixelFormat.RGBA_8888,2)) {
+            attach(generation,sink.getSurface(),1024,576);
+            for (int strength:new int[]{100,0}) {
+                configure(new int[]{0,0,1,0,101,101,101,0,32768,32768,0,strength});
+                check(draw(generation,jpeg)==PRESENTED,"Missing cube frame");
+                try(Image image=receive(sink)) {
+                    byte[] graded=readMeter();
+                    checkBins(graded);
+                    for(int i=0;i<256*144;i+=31) {
+                        int from=((i/256*4+2)*1024+(i%256*4+2))*4;
+                        for(int c=0;c<3;c++)
+                            check(graded[i*4+c]==(strength==0?rgba[from+c]:c==0?-1:0),"LUT strength");
+                    }
+                }
+            }
+            detach(generation);
+        } finally {stop();}
         check(jpeg.equals(ByteBuffer.wrap(data)), "Source JPEG changed");
-        System.out.println("PASS Java Surface, 8 bindings, 36 frames including zoom, stale generations, pause, restart and original pixels");
+        System.out.println("PASS Java Surface, 9 bindings, 38 frames, custom cube and RGBY bins including zoom, stale generations, pause, restart and original pixels");
     }
 }

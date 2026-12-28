@@ -339,6 +339,43 @@ public final class Monitor implements Closeable {
         }
     }
 
+    // The slot belongs to the camera worker until the callback. A previous
+    // displayed frame stays available for snapshots while a read is pending.
+    static final class SurfaceFrame {
+        ByteBuffer storage;
+        byte[] packet;
+        int capacity = 192 * 1024;
+
+        ByteBuffer writable(int bytes) {
+            if (storage == null || storage.capacity() < bytes)
+                storage = ByteBuffer.allocateDirect(bytes);
+            storage.clear();
+            return storage;
+        }
+    }
+
+    void requestSurface(SurfaceFrame frame, Consumer<SurfaceFrame> result) {
+        try {
+            worker.execute(() -> result.accept(readFrame(camera -> {
+                frame.packet = null;
+                if (camera instanceof Wifi wifi && wifi.directPreview()) {
+                    ByteBuffer slot = frame.writable(frame.capacity);
+                    int n = wifi.receivePreview(slot);
+                    if (n == 0) return null;
+                    if (n > slot.capacity()) {
+                        frame.capacity = n;
+                        return null;
+                    }
+                    slot.limit(n);
+                } else {
+                    frame.packet = packPreview(camera);
+                    if (frame.packet == null) return null;
+                }
+                return frame;
+            })));
+        } catch (RejectedExecutionException closed) { result.accept(null); }
+    }
+
     private byte[] packPreview(Transport camera) throws IOException {
         try (InputStream jpeg = openJpeg(camera)) {
             if (jpeg == null) return null;

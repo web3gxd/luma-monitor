@@ -31,6 +31,16 @@ final class AndroidBridge {
     private boolean written;
     volatile VulkanPreview renderer;
     @JavascriptInterface public boolean vulkan() { return renderer!=null; }
+    @JavascriptInterface public void interruptPreview() {
+        VulkanPreview current=renderer;
+        if(current!=null) current.interrupt();
+    }
+    @JavascriptInterface public boolean importCube(String text) {
+        VulkanPreview current = renderer;
+        if (current == null || text == null) return false;
+        current.cube = text.isEmpty() ? null : text;
+        return current.cube != null;
+    }
     @JavascriptInterface public void releasePreview() {
         VulkanPreview current=renderer;
         if(current!=null) activity.runOnUiThread(current::reset);

@@ -51,7 +51,7 @@ def check_arm64(image):
 
 
 def check_transport(image):
-    for method in ("version", "open", "exchange", "receivePhoto", "close", "closed"):
+    for method in ("version", "open", "exchange", "receivePreview", "receivePhoto", "close", "closed"):
         assert f"Java_dev_luma_monitor_NativeCore_{method}\0".encode() in image, method
 
 
@@ -75,6 +75,8 @@ def check(release, windows_only, preview=False):
             "runtime/bin/server/jvm.dll",
         ):
             assert f"{NAME}/{name}" in expected, name
+        if preview:
+            assert f"{NAME}/app/viewfinder.exe" in expected
         core = portable.read(f"{NAME}/app/luma_core.dll")
         check_transport(core)
         for method in ("NativeCore_inspect", "Thumbnail_render"):
@@ -91,7 +93,7 @@ def check(release, windows_only, preview=False):
     print("PASS Windows ZIP, launcher, runtime, native library and web assets")
     if not windows_only:
         path = release / f"{NAME}.apk"
-        code = int(re.search(r"versionCode\s*=\s*(\d+)", config)[1])
+        code = int(re.search(r"versionCode\s*=\s*if \(preview\) (\d+) else (\d+)", config)[1 if preview else 2])
         package = "dev.luma.monitor"
         if preview:
             package += ".vulkan"
@@ -106,7 +108,7 @@ def check(release, windows_only, preview=False):
                 assert apk.getinfo(surface).compress_type == 0
                 renderer = apk.read(surface)
                 check_arm64(renderer)
-                for method in ("start", "stop", "attach", "detach", "submit", "configure", "meter"):
+                for method in ("start", "startCube", "stop", "attach", "detach", "submit", "configure", "meter"):
                     assert f"Java_dev_luma_monitor_NativeDisplay_{method}\0".encode() in renderer, method
             assert sorted(n for n in apk.namelist() if n.endswith(".so")) == sorted(libraries)
             lib = apk.getinfo("lib/arm64-v8a/libluma_core.so")

@@ -19,6 +19,8 @@ import java.util.prefs.Preferences;
 public final class Desktop {
     private final String ticket = UUID.randomUUID().toString();
     private final Monitor monitor;
+    private final NativeView clean = new NativeView();
+    private boolean testServer;
     private final PhotoFolder photos = new PhotoFolder();
     private final HttpServer server;
     private volatile long lastSeen = System.nanoTime();
@@ -101,7 +103,12 @@ public final class Desktop {
                         return;
                     }
                     String cmd = URLDecoder.decode(query.substring(4), StandardCharsets.UTF_8);
-                    body = (cmd.equals("ping") ? "{}" : monitor.command(cmd)).getBytes(StandardCharsets.UTF_8);
+                    if (cmd.equals("disconnect") || cmd.startsWith("wifi:") || cmd.equals("usb")) clean.stop();
+                    String answer;
+                    if (cmd.startsWith("view:")) answer = clean.run(cmd.substring(5), monitor, testServer);
+                    else if (cmd.equals("endView")) { clean.stop(); answer = "{}"; }
+                    else answer = cmd.equals("ping") ? "{}" : monitor.command(cmd);
+                    body = answer.getBytes(StandardCharsets.UTF_8);
                     mime = "application/json";
                 }
             } else {
@@ -150,11 +157,12 @@ public final class Desktop {
 
     public static void main(String[] args) throws IOException, InterruptedException {
         var app = new Desktop();
+        app.testServer = args.length == 1 && args[0].equals("--test-server");
         app.server.start();
         Runtime.getRuntime().addShutdownHook(new Thread(app.monitor::close));
         String url = "http://127.0.0.1:" + app.server.getAddress().getPort() + "/#" + app.ticket;
         try {
-            if (args.length == 1 && args[0].equals("--test-server")) {
+            if (app.testServer) {
                 String folder = System.getenv("LUMA_TEST_FOLDER");
                 if (folder!=null) app.photos.open(Path.of(folder));
                 System.out.println(url);
@@ -162,6 +170,7 @@ public final class Desktop {
             else launch(url);
             while (System.nanoTime() - app.lastSeen < TimeUnit.SECONDS.toNanos(100)) Thread.sleep(2000);
         } finally {
+            app.clean.stop();
             app.server.stop(0);
             System.exit(0);
         }

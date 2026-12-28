@@ -243,10 +243,31 @@ fn send_to_java<'a>(
 // are returned separately so a Busy response cannot publish a partial object.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_luma_monitor_NativeCore_receivePhoto<'a>(
-    mut scope: EnvUnowned<'a>,
+    scope: EnvUnowned<'a>,
     _: JClass<'a>,
     id: i64,
     target: JByteBuffer<'a>,
+) -> i32 {
+    receive_direct(scope, id, target, false)
+}
+
+// For the preview, return its exact size. A larger value than capacity requests
+// a bigger staging slot next time without replaying the transaction.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeCore_receivePreview<'a>(
+    scope: EnvUnowned<'a>,
+    _: JClass<'a>,
+    id: i64,
+    target: JByteBuffer<'a>,
+) -> i32 {
+    receive_direct(scope, id, target, true)
+}
+
+fn receive_direct<'a>(
+    mut scope: EnvUnowned<'a>,
+    id: i64,
+    target: JByteBuffer<'a>,
+    preview: bool,
 ) -> i32 {
     scope
         .with_env(|env| -> Result<_> {
@@ -269,11 +290,24 @@ pub extern "system" fn Java_dev_luma_monitor_NativeCore_receivePhoto<'a>(
             let Ok(mut session) = link.command.lock() else {
                 return Ok(-1);
             };
-            // SAFETY: DirectPhotos creates this exact-size writable slice of
+            // SAFETY: DirectPhotos and the preview worker lend a writable slice of
             // allocateDirect memory. It is initialized, exclusive and retained
             // by the JNI local reference for the entire call. Neither Session
             // nor its cancellation path retains the slice or its address.
             let destination = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+            if preview {
+                return Ok(match session.preview(true) {
+                    Ok(Some(jpeg)) => {
+                        if jpeg.len() <= size {
+                            destination[..jpeg.len()].copy_from_slice(jpeg);
+                        }
+                        jpeg.len() as i32
+                    }
+                    Ok(None) => 0,
+                    Err(Error::Ptp(code)) => -1 - i32::from(code),
+                    Err(Error::Io(_)) => -1,
+                });
+            }
             Ok(match session.read_photo(destination) {
                 Ok(()) => 0,
                 Err(Error::Ptp(code)) => i32::from(code) + 1,

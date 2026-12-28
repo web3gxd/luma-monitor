@@ -397,6 +397,20 @@ public final class Wifi implements Transport, PreviewSource, Monitor.PhotoReader
         return new Jpeg(jpeg, size);
     }
 
+    // Use the native fast path only after the handshake selected GetObject.
+    // HTTP streaming and discovery still own their own frame lifecycle.
+    synchronized boolean directPreview() {
+        return nativeHandle != 0 && reader != null && reader.usePtp && !reader.paused;
+    }
+
+    synchronized int receivePreview(ByteBuffer target) throws IOException {
+        if (!directPreview()) return 0;
+        int n = NativeCore.receivePreview(nativeHandle, target);
+        if (n == -1) throw new IOException("Соединение с Sony прервано");
+        if (n < 0) throw new PtpError(-1-n);
+        return n;
+    }
+
     private InputStream objectFrame() throws IOException {
         byte[] data = exchange(0x1009, null, new int[]{0xFFFFC002}, true, 0);
         if (nativeHandle == 0) return pool.jpeg(data, received);
