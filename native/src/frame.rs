@@ -8,6 +8,11 @@ pub fn jpeg(packet: &[u8]) -> Option<&[u8]> {
     jpeg_range(packet).map(|range| &packet[range])
 }
 
+/// WIC and native image decoders can borrow the exact input range in place.
+pub fn jpeg_mut(packet: &mut [u8]) -> Option<&mut [u8]> {
+    jpeg_range(packet).map(|range| &mut packet[range])
+}
+
 pub(crate) fn jpeg_range(packet: &[u8]) -> Option<std::ops::Range<usize>> {
     if packet.len() >= 5 && packet.starts_with(SOI) && packet.ends_with(EOI) {
         return Some(0..packet.len());

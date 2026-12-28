@@ -10,7 +10,6 @@ const LIMIT: usize = 4 << 20;
 const PHOTO_LIMIT: usize = 64 << 20;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const GRACE: Duration = Duration::from_secs(2);
-#[cfg(windows)]
 const SLICE: Duration = Duration::from_millis(200);
 const PONG: &[u8] = &[8, 0, 0, 0, 14, 0, 0, 0];
 
@@ -151,6 +150,29 @@ impl Read for Replies<'_> {
     }
 }
 
+struct Handshake<'a> {
+    socket: &'a TcpStream,
+    cancelled: &'a dyn Fn() -> bool,
+    deadline: std::time::Instant,
+}
+
+impl Read for Handshake<'_> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while !(self.cancelled)() {
+            if std::time::Instant::now() >= self.deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.socket.read(dst) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+        Err(ErrorKind::ConnectionAborted.into())
+    }
+}
+
 pub struct Session {
     channels: Arc<Channels>,
     sequence: u32,
@@ -161,14 +183,55 @@ pub struct Session {
 impl Session {
     /// GUID is already in Sony wire order. The first reply can wait for manual pairing.
     pub fn connect(addr: SocketAddr, guid: [u8; 16]) -> io::Result<Self> {
+        Self::connect_inner(addr, guid, None)
+    }
+
+    /// Interrupt a pairing wait without retrying InitCommand or losing a partial ACK.
+    pub fn connect_cancellable(
+        addr: SocketAddr,
+        guid: [u8; 16],
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        Self::connect_inner(addr, guid, Some(&cancelled))
+    }
+
+    fn connect_inner(
+        addr: SocketAddr,
+        guid: [u8; 16],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<Self> {
+        let check = || {
+            if cancelled.is_some_and(|stop| stop()) {
+                Err(io::Error::from(ErrorKind::ConnectionAborted))
+            } else {
+                Ok(())
+            }
+        };
         let open = |timeout| {
+            check()?;
             let socket = TcpStream::connect_timeout(&addr, Duration::from_millis(3500))?;
+            check()?;
             socket.set_nodelay(true)?;
             socket.set_write_timeout(Some(TIMEOUT))?;
-            socket.set_read_timeout(Some(timeout))?;
+            socket.set_read_timeout(Some(if cancelled.is_some() { SLICE } else { timeout }))?;
             Ok::<_, io::Error>(socket)
         };
-        let mut command = open(Duration::from_secs(60))?;
+        let ack = |socket: &TcpStream, body: &mut [u8], timeout: Duration| {
+            let Some(cancelled) = cancelled else {
+                return packet(socket, body);
+            };
+            let deadline = std::time::Instant::now() + timeout;
+            packet(
+                Handshake {
+                    socket,
+                    cancelled,
+                    deadline,
+                },
+                body,
+            )
+        };
+        let pairing = Duration::from_secs(60);
+        let mut command = open(pairing)?;
         let mut tx = Vec::with_capacity(96);
         let name = "LUMA Monitor\0";
         start(&mut tx, 1, 20 + 2 * name.len());
@@ -177,7 +240,7 @@ impl Session {
         tx.extend(0x10000u32.to_le_bytes());
         command.write_all(&tx)?;
         let mut buf = [0; 4088];
-        let (kind, n) = packet(&command, &mut buf)?;
+        let (kind, n) = ack(&command, &mut buf, pairing)?;
         if kind != 2 || n < 4 {
             return Err(io::Error::new(
                 ErrorKind::ConnectionRefused,
@@ -190,7 +253,7 @@ impl Session {
         start(&mut tx, 3, 4);
         tx.extend_from_slice(&buf[..4]);
         events.write_all(&tx)?;
-        if packet(&events, &mut buf)?.0 != 4 {
+        if ack(&events, &mut buf, TIMEOUT)?.0 != 4 {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "Нет канала событий Sony",

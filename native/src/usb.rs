@@ -9,6 +9,18 @@ const MAX_REPLY: usize = HEADER + 5 * 4;
 const LIMIT: usize = 8 << 20;
 const TRANSFER: usize = 65536;
 
+/// Keep the camera status distinct from a broken bulk transfer.
+#[derive(Debug)]
+pub struct PtpError(pub u16);
+
+impl std::fmt::Display for PtpError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "USB PTP 0x{:04x}", self.0)
+    }
+}
+
+impl std::error::Error for PtpError {}
+
 /// GetObject for Sony's live image handle. Never consume a captured photo.
 pub fn request(id: u32) -> [u8; 16] {
     let mut command = [0; 16];
@@ -27,6 +39,11 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// Hand a coalesced tail back to the control parser when leaving Live View.
+    pub fn take_pending(&mut self) -> &[u8] {
+        &self.bytes[std::mem::take(&mut self.pending)]
+    }
+
     /// Read one transaction after sending request(id). A framing or transport
     /// error drops the partial packet. The caller handles session recovery.
     pub fn read(
@@ -66,7 +83,7 @@ impl Preview {
                     let payload = &mut self.bytes[start + HEADER..start + data];
                     return Ok(jpeg_range(payload).map(|range| &mut payload[range]));
                 }
-                _ => return Err(io::Error::other(format!("USB PTP 0x{code:04x}"))),
+                _ => return Err(io::Error::other(PtpError(code))),
             }
         }
     }
