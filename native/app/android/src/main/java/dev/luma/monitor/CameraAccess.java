@@ -1,0 +1,244 @@
+package dev.luma.monitor;
+
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import android.hardware.usb.UsbRequest;
+import android.hardware.usb.UsbEndpoint;
+import java.nio.ByteBuffer;
+import java.util.concurrent.TimeoutException;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+
+/** Main-looper lifetime of the USB grant or local Wi-Fi binding. Bulk I/O is Rust-owned. */
+final class CameraAccess implements AutoCloseable {
+    private final Context app;
+    private final long owner;
+    private long active;
+    private UsbDeviceConnection device;
+    private UsbInterface ptp;
+    private UsbRequest event;
+    private ByteBuffer eventBytes;
+    private BroadcastReceiver receiver;
+    private Network bound;
+    private final Handler timer = new Handler(Looper.getMainLooper());
+
+    CameraAccess(Context ctx, long owner) {
+        this.app = ctx.getApplicationContext();
+        this.owner = owner;
+    }
+
+    private void fail(long id, String error) {
+        fail(id, error, false);
+    }
+    private void fail(long id, String error, boolean denied) {
+        if (id != active) return;
+        close();
+        // -2 ends automatic recovery after a rejected or expired prompt.
+        NativeActivity.prepared(owner, id, denied ? -2 : -1, 0, 0, error);
+    }
+
+    @SuppressWarnings("deprecation")
+    void prepare(long id, boolean useUsb) {
+        close();
+        active = id;
+        try {
+            if (!useUsb) {
+                ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+                if (cm != null) {
+                    for (Network network : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                && cm.bindProcessToNetwork(network)) {
+                            bound = network;
+                            break;
+                        }
+                    }
+                }
+                NativeActivity.prepared(owner, id, -1, 0, 0, "");
+                return;
+            }
+            UsbManager usb = app.getSystemService(UsbManager.class);
+            if (usb == null) { fail(id, "На устройстве нет USB Host"); return; }
+            UsbDevice camera = null;
+            UsbInterface iface = null;
+            for (UsbDevice candidate : usb.getDeviceList().values()) {
+                // Enumeration order is not a camera identity, especially after reconnect.
+                if (candidate.getVendorId() != 0x054c || candidate.getProductId() != 0x0d97) continue;
+                if (camera != null) { fail(id, "Подключи к USB одну Sony ZV-E10"); return; }
+                camera = candidate;
+                for (int i = 0; i < camera.getInterfaceCount(); i++) {
+                    UsbInterface port = camera.getInterface(i);
+                    if (port.getInterfaceClass() != UsbConstants.USB_CLASS_STILL_IMAGE || port.getAlternateSetting() != 0) continue;
+                    if (iface != null) { fail(id, "Неоднозначный интерфейс PC Remote"); return; }
+                    iface = port;
+                }
+            }
+            if (camera == null || iface == null) {
+                fail(id, "ZV-E10 не найдена. Проверь кабель OTG и режим PC Remote → USB");
+                return;
+            }
+            if (usb.hasPermission(camera)) claim(id, usb, camera, iface);
+            else grant(id, usb, camera, iface);
+        } catch (RuntimeException error) {
+            fail(id, useUsb ? "Нет доступа к USB. Проверь режим камеры" : "Нет доступа к сети Sony");
+        }
+    }
+
+    private void grant(long id, UsbManager usb, UsbDevice camera, UsbInterface iface) {
+        // Session numbers restart on Activity recreation. A previous permission
+        // sheet can still return after its receiver has been unregistered.
+        String action = app.getPackageName() + ".USB_" + java.util.UUID.randomUUID();
+        receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                if (active != id || !action.equals(intent.getAction())) return;
+                cancelGrant();
+                try {
+                    if (usb.hasPermission(camera)) claim(id, usb, camera, iface);
+                    else fail(id, "Нужен доступ к ZV-E10 по USB", true);
+                } catch (RuntimeException e) { fail(id, "Доступ к USB потерян"); }
+            }
+        };
+        IntentFilter filter = new IntentFilter(action);
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else app.registerReceiver(receiver, filter);
+        Intent broadcast = new Intent(action).setPackage(app.getPackageName());
+        PendingIntent grant = PendingIntent.getBroadcast(app, camera.getDeviceId(), broadcast,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
+        usb.requestPermission(camera, grant);
+        timer.postDelayed(() -> fail(id, "Истекло время ожидания разрешения USB", true), 30000);
+    }
+
+    private void claim(long id, UsbManager usb, UsbDevice camera, UsbInterface iface) {
+        int input = 0, output = 0;
+        UsbEndpoint interrupt = null;
+        for (int i = 0; i < iface.getEndpointCount(); i++) {
+            var ep = iface.getEndpoint(i);
+            boolean in = ep.getDirection() == UsbConstants.USB_DIR_IN;
+            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                if ((in ? input : output) != 0) {
+                    fail(id, "Неоднозначный интерфейс PC Remote");
+                    return;
+                }
+                if (in) input = ep.getAddress(); else output = ep.getAddress();
+            } else if (in && ep.getType() == UsbConstants.USB_ENDPOINT_XFER_INT) {
+                interrupt = ep;
+            }
+        }
+        if (input == 0 || output == 0) { fail(id, "Нет каналов USB PTP"); return; }
+        device = usb.openDevice(camera);
+        if (device == null || !device.claimInterface(iface, true)) {
+            fail(id, "USB занят. Закрой другие приложения для Sony");
+            return;
+        }
+        ptp = iface;
+        // Keep a single interrupt IN queued, like the previous Android
+        // transport. Never issue synchronous interrupt reads alongside PTP.
+        if (interrupt != null) {
+            var pending = new UsbRequest();
+            try {
+                ByteBuffer buffer = ByteBuffer.allocateDirect(Math.max(64, interrupt.getMaxPacketSize()));
+                if (pending.initialize(device, interrupt) && pending.queue(buffer)) {
+                    event = pending;
+                    eventBytes = buffer;
+                }
+            } catch (RuntimeException ignored) {
+                // Optional. SDIO remains the authoritative source of status.
+            } finally {
+                if (event != pending) pending.close();
+            }
+        }
+        int fd = device.getFileDescriptor();
+        if (fd < 0) { fail(id, "Соединение с USB закрыто"); return; }
+        trace("claimed");
+        NativeActivity.prepared(owner, id, fd, input, output, "");
+    }
+
+    // Invoked at the existing status cadence. No timer, polling thread,
+    // or per-frame JNI traffic. Bulk traffic on this device is synchronous.
+    void drain(long id) {
+        if (active != id || event == null) return;
+        try {
+            if (device.requestWait(0) == event) {
+                eventBytes.clear();
+                if (event.queue(eventBytes)) return;
+            }
+        } catch (TimeoutException pending) {
+            return;
+        } catch (RuntimeException disconnected) {
+            // The camera worker handles unplug and recovery.
+        }
+        stopEvents();
+    }
+    private void stopEvents() {
+        if (event == null) return;
+        try {
+            event.cancel();
+            device.requestWait(0);
+        } catch (TimeoutException | RuntimeException ignored) { }
+        try { event.close(); } catch (RuntimeException ignored) { }
+        event = null;
+        eventBytes = null;
+    }
+
+    private void cancelGrant() {
+        timer.removeCallbacksAndMessages(null);
+        if (receiver != null) {
+            try { app.unregisterReceiver(receiver); } catch (IllegalArgumentException ignored) { }
+            receiver = null;
+        }
+    }
+    void trace(String state) {
+        if (device != null) android.util.Log.i("LumaUSB", state);
+    }
+
+    // releaseInterface acts on the shared USB connection even when Rust
+    // has duplicated the fd. Wait for the worker's CloseSession response.
+    // The fallback only runs if the native host exits without a callback.
+    void retire(boolean changing) {
+        if (device == null) { close(); return; }
+        trace(changing ? "recreating activity" : "destroying activity");
+        long session = active;
+        timer.postDelayed(() -> {
+            if (active == session) {
+                trace("release timeout");
+                close();
+            }
+        }, 6000);
+    }
+
+    void release(long caller, long id) {
+        if (caller == owner && id == active) close();
+    }
+
+    @Override public void close() {
+        active = 0;
+        cancelGrant();
+        if (device != null) {
+            trace("release interface");
+            stopEvents();
+            try { if (ptp != null) device.releaseInterface(ptp); }
+            catch (RuntimeException ignored) { }
+            device.close();
+            device = null;
+            ptp = null;
+        }
+        if (bound != null) {
+            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+            if (cm != null && bound.equals(cm.getBoundNetworkForProcess())) cm.bindProcessToNetwork(null);
+            bound = null;
+        }
+    }
+}

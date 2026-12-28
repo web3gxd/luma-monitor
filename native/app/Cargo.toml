@@ -1,0 +1,57 @@
+[package]
+name = "luma-monitor"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "luma-monitor"
+path = "src/main.rs"
+
+[features]
+qa = ["luma-sony/qa", "luma-render/jpeg-bench"]
+
+[dependencies]
+luma-core = { path = "..", default-features = false }
+luma-render = { path = "../gpu" }
+luma-sony = { path = "../sony" }
+luma-media = { path = "../media" }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan"] }
+pollster = "1.0.3"
+epaint = { version = "0.38.1", default-features = false, features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+base64 = "0.22"
+svgtypes = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+luma-photo = { path = "../photo" }
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+  "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole",
+  "Win32_System_SystemInformation", "Win32_System_Threading",
+  "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22.5", default-features = false }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[profile.mobile]
+inherits = "release"
+opt-level = "s"

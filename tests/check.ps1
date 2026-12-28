@@ -4,7 +4,7 @@ param([string]$Bind, [switch]$JavaOnly, [switch]$WindowsOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
-    if (!(Test-Path -LiteralPath 'build/native/lumawia.dll')) { throw 'Run ./build.ps1 first' }
+    if (!(Test-Path -LiteralPath 'build/native/lumawia.dll')) { throw 'This suite needs the comparison client. Run ./build.ps1 -Legacy -WindowsOnly first' }
     $classes = New-Item -ItemType Directory -Force -Path 'build/tests'
     $sources = Get-ChildItem -LiteralPath 'shared', 'windows/dev', 'windows/tests', 'tests/dev', 'android/tests' -Filter '*.java' -File -Recurse
     & javac.exe --release 17 -encoding UTF-8 -d $classes.FullName $sources.FullName 'android/src/main/java/dev/luma/monitor/UsbPtp.java'

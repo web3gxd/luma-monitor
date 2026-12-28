@@ -17,8 +17,6 @@ import time
 import urllib.request
 
 from PIL import Image
-from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace
-import websocket
 
 import mock_sony
 
@@ -26,7 +24,7 @@ import mock_sony
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "dev.luma.monitor.pixelqa"
 JAVA = Path("android/src/main/java/dev/luma/monitor")
-ADB = Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb"
+ADB = Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb" if os.environ.get("ANDROID_HOME") else "adb"
 
 
 def build(work, usb, recovery, native=False, surface=False):
@@ -151,6 +149,7 @@ def start_fixture(stack):
 
 
 def power(path):
+    from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace
     trace = Trace.FromString(path.read_bytes())
     gpu, readings = set(), {}
     for packet in trace.packet:
@@ -237,6 +236,7 @@ class Pixel:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.local}/json", timeout=5) as response:
             tabs = json.load(response)
         debug = next(t["webSocketDebuggerUrl"] for t in tabs if t["url"] == "https://app.local/index.html")
+        import websocket
         self.socket = websocket.create_connection(debug, suppress_origin=True, timeout=15)
         stack.callback(self.socket.close)
 

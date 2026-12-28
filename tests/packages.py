@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "LUMA Monitor"
 
 
-def android_identity(apk, version, code, package):
+def android_identity(apk, version, code, package, activity="MainActivity"):
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     tools = max(
         (
@@ -29,9 +29,10 @@ def android_identity(apk, version, code, package):
         "Wrong Android package"
     )
     assert "application-debuggable" not in info
-    assert "launchable-activity: name='dev.luma.monitor.MainActivity'" in info
+    assert f"launchable-activity: name='dev.luma.monitor.{activity}'" in info
     subprocess.run(["java", "-jar", tools / "lib/apksigner.jar", "verify", apk], check=True)
     subprocess.run([tools / "zipalign.exe", "-c", "-P", "16", "4", apk], check=True)
+    return info
 
 
 def check_arm64(image):

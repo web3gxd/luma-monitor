@@ -1,5 +1,12 @@
 [CmdletBinding()]
-param([switch]$WindowsOnly, [switch]$VulkanPreview)
+param([switch]$WindowsOnly, [switch]$AndroidOnly, [switch]$QA, [switch]$Test, [switch]$Offline,
+      [switch]$Legacy, [switch]$VulkanPreview)
+if (!$Legacy -and !$VulkanPreview) {
+    & "$PSScriptRoot/native/app/build.ps1" -WindowsOnly:$WindowsOnly -AndroidOnly:$AndroidOnly -QA:$QA -Test:$Test -Offline:$Offline
+    return
+}
+if ($AndroidOnly -or $QA -or $Test -or $Offline) { throw 'These options are for Native 1.0.' }
+if ($Legacy -and $VulkanPreview) { throw 'Select one rollback version.' }
 if ($WindowsOnly -and $VulkanPreview) { throw 'VulkanPreview needs Android' }
 $ErrorActionPreference = 'Stop'
 $name = 'LUMA Monitor'
