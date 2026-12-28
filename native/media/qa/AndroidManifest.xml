@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.luma.monitor.mediaqa" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
+    <application android:hasCode="true" android:testOnly="true"
+        android:allowBackup="false" android:extractNativeLibs="true" android:label="LUMA media QA"/>
+    <instrumentation android:name="dev.luma.monitor.MediaSmoke"
+        android:targetPackage="dev.luma.monitor.mediaqa" />
+</manifest>
