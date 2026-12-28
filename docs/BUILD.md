@@ -1,6 +1,9 @@
 # Build LUMA Monitor
 
-Run `./build.ps1` from the project root in PowerShell 7 on Windows x64. The output goes to `release/`.
+1. Install JDK 17, Visual Studio Build Tools with C++ and Windows SDK on Windows x64.
+2. For Android, install SDK 35 and set `ANDROID_HOME`. For the native version, install Rust for MSVC x64, Android NDK 25.2.9519653 and the Rust target `aarch64-linux-android`.
+3. Run `./build.ps1` from the project root in PowerShell 7. Use `./build.ps1 -WindowsOnly` for Windows alone.
+4. Open `release/` to find the APK and Windows ZIP.
 
 ## Сборка
 
