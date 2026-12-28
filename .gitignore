@@ -49,3 +49,8 @@ __pycache__/
 !docs/windows.jpg
 /native/target/
 /native/gpu/target/
+
+/plan.md
+/FAILURE.md
+/decisions.md
+/HANDOFF.md
