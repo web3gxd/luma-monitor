@@ -210,10 +210,9 @@ impl App {
                 }
             }
             A::Still => self.save_still(),
+            A::StopPreview => self.stop_recording(),
             A::Record => {
-                if self.m.media.recording || self.m.media.changing {
-                    self.stop_recording();
-                } else if !self.m.can_record() {
+                if !self.m.can_record() {
                     self.notify("Для записи нужен активный видеопоток");
                 } else if self.m.media.mic {
                     self.host(Output::AudioPermission);
@@ -231,14 +230,10 @@ impl App {
                     });
                 }
             }
-            A::RecSony => self.send_camera(
-                if self.m.camera.recording() {
-                    Command::Stop
-                } else {
-                    Command::Start
-                },
-                Purpose::Record,
-            ),
+            // The action belongs to the button that was pressed. Never
+            // reinterpret a held STOP as START after a change on the body.
+            A::RecSony => self.send_camera(Command::Start, Purpose::Record),
+            A::StopSony => self.send_camera(Command::Stop, Purpose::Record),
             A::Play => self.play(),
             A::Bright => {
                 self.m.bright = !self.m.bright;

@@ -9,12 +9,7 @@ impl Ui<'_, '_> {
         }
     }
     pub(super) fn rec_style(&self) -> Style {
-        if !self.m.camera.online
-            || self.m.camera.busy
-            || self.m.camera.rec_pending.is_some()
-            || self.m.camera.status_stale
-            || self.m.camera.status.rec < 0
-        {
+        if !self.m.camera.rec_ready() {
             Off
         } else if self.m.camera.recording() {
             Red
@@ -197,9 +192,9 @@ impl Ui<'_, '_> {
             x -= 125.;
             self.button(
                 rect(x, y, 125., 40.),
-                A::RecSony,
+                if rec { A::StopSony } else { A::RecSony },
                 if rec { "stop" } else { "rec" },
-                if self.m.camera.status_stale {
+                if self.m.camera.status_stale || self.m.camera.status.rec < 0 {
                     "REC ?"
                 } else if pending {
                     "Ожидание…"
@@ -216,7 +211,7 @@ impl Ui<'_, '_> {
         x -= 163.;
         self.button(
             rect(x, y, 163., 40.),
-            A::Record,
+            if rec { A::StopPreview } else { A::Record },
             if rec { "stop" } else { "rec" },
             if rec {
                 "Остановить"

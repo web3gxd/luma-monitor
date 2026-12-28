@@ -664,9 +664,9 @@ impl App {
         self.m.media.recording = false;
         self.media.started = None;
         self.dirty = true;
+        // Visibility alone controls when a background USB session expires.
         if !self.foreground() {
             self.pause_media();
-            self.background_at = Some(Instant::now() + Duration::from_secs(10));
         }
         let target = self.media.target.take().unwrap();
         job(&self.tx, move || match rec.finish() {

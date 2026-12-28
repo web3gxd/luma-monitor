@@ -138,6 +138,7 @@ final class CameraAccess implements AutoCloseable {
             }
         }
         if (input == 0 || output == 0) { fail(id, "Нет каналов USB PTP"); return; }
+        long started = android.os.SystemClock.elapsedRealtime();
         device = usb.openDevice(camera);
         if (device == null || !device.claimInterface(iface, true)) {
             fail(id, "USB занят. Закрой другие приложения для Sony");
@@ -162,7 +163,8 @@ final class CameraAccess implements AutoCloseable {
         }
         int fd = device.getFileDescriptor();
         if (fd < 0) { fail(id, "Соединение с USB закрыто"); return; }
-        trace("claimed");
+        trace(event == null ? "claimed, interrupt IN unavailable" : "claimed, interrupt IN queued");
+        traceDelay("claim", started);
         NativeActivity.prepared(owner, id, fd, input, output, "");
     }
 
@@ -170,8 +172,10 @@ final class CameraAccess implements AutoCloseable {
     // or per-frame JNI traffic. Bulk traffic on this device is synchronous.
     void drain(long id) {
         if (active != id || event == null) return;
+        boolean received = false;
         try {
             if (device.requestWait(0) == event) {
+                received = true;
                 eventBytes.clear();
                 if (event.queue(eventBytes)) return;
             }
@@ -180,6 +184,7 @@ final class CameraAccess implements AutoCloseable {
         } catch (RuntimeException disconnected) {
             // The camera worker handles unplug and recovery.
         }
+        trace(received ? "interrupt IN requeue failed" : "interrupt IN wait failed");
         stopEvents();
     }
     private void stopEvents() {
@@ -187,8 +192,10 @@ final class CameraAccess implements AutoCloseable {
         try {
             event.cancel();
             device.requestWait(0);
-        } catch (TimeoutException | RuntimeException ignored) { }
-        try { event.close(); } catch (RuntimeException ignored) { }
+        } catch (TimeoutException pending) {
+            // Cancellation need not have completed yet.
+        } catch (RuntimeException ignored) { trace("interrupt IN cancel failed"); }
+        try { event.close(); } catch (RuntimeException ignored) { trace("interrupt IN close failed"); }
         event = null;
         eventBytes = null;
     }
@@ -202,6 +209,11 @@ final class CameraAccess implements AutoCloseable {
     }
     void trace(String state) {
         if (device != null) android.util.Log.i("LumaUSB", state);
+    }
+
+    private void traceDelay(String stage, long started) {
+        long elapsed = android.os.SystemClock.elapsedRealtime() - started;
+        if (elapsed > 16) trace(stage + " took " + elapsed + " ms");
     }
 
     // releaseInterface acts on the shared USB connection even when Rust
@@ -227,11 +239,14 @@ final class CameraAccess implements AutoCloseable {
         active = 0;
         cancelGrant();
         if (device != null) {
-            trace("release interface");
+            long started = android.os.SystemClock.elapsedRealtime();
             stopEvents();
-            try { if (ptp != null) device.releaseInterface(ptp); }
-            catch (RuntimeException ignored) { }
-            device.close();
+            if (ptp != null) {
+                try { trace(device.releaseInterface(ptp) ? "interface released" : "release failed"); }
+                catch (RuntimeException ignored) { trace("release failed"); }
+            }
+            try { device.close(); } catch (RuntimeException ignored) { trace("close failed"); }
+            traceDelay("release", started);
             device = null;
             ptp = null;
         }

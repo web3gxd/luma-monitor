@@ -237,7 +237,7 @@ def record_steps(steps,mobile):
     steps += local(mobile,"Record") + [["wait","recording"],500,["state","rec"],["capture","record"],900]
     if not mobile:
         steps += [["key",122],["key",27],["state","escaped"],["hide"],700,["show"],["wait","camera"]]
-    steps += local(mobile,"Record") + [["wait","saved"],["state","stopped"]]
+    steps += local(mobile,"StopPreview") + [["wait","saved"],["state","stopped"]]
     if mobile:
         steps += [["back"]]
     steps += local(mobile,"Still") + [["wait","saved:2"],["state","done"]]
@@ -413,7 +413,7 @@ def scenario(args):
                   ["pointer","down",200,205],["pointer","up",200,110]]
     else:
         steps += [["key",9],["state","clean"],["key",9]]
-    steps += [["click","RecSony"],1000,["state","stop"],["click","Open(Tools(Frame))" if args.serial else "Open(Tools(Light))"],
+    steps += [["click","StopSony"],1000,["state","stop"],["click","Open(Tools(Frame))" if args.serial else "Open(Tools(Light))"],
               ["capture","tools"],["back"],["hide"],600,["show"],["wait","camera"],["state","done"]]
     return steps
 

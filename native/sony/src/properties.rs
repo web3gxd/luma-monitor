@@ -168,8 +168,19 @@ impl Status {
         matches!(self.dest, 0x10 | 0x11)
     }
 
+    /// Only confirmed idle and recording states can authorize another action.
+    pub fn recording_state(&self) -> Option<bool> {
+        match self.rec {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
     pub fn can_take_photo(&self) -> bool {
-        self.saves_to_card() && self.rec != 1 && (1..0xffff_ffff).contains(&self.photos)
+        self.saves_to_card()
+            && self.recording_state() == Some(false)
+            && (1..0xffff_ffff).contains(&self.photos)
     }
 
     /// Accessing C001 before the ready bit and a nonzero count can hang the camera.

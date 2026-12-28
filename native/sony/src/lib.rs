@@ -311,7 +311,7 @@ impl Camera {
             Command::Start | Command::Stop => {
                 self.refresh()?;
                 let start = queued.command == Command::Start;
-                if self.status.rec < 0 || (self.status.rec == 1) == start {
+                if self.status.recording_state() != Some(!start) {
                     return Err(Error::Rejected("Проверь статус REC на Sony"));
                 }
                 self.cancel.check_epoch(epoch)?;

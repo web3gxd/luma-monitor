@@ -109,7 +109,7 @@ impl Ui<'_, '_> {
         let cam = (A::Open(Page::Controls), "camera", "CAM", Tile);
         let rec = if self.m.camera.recording() {
             (
-                A::RecSony,
+                A::StopSony,
                 "stop",
                 if self.m.camera.rec_pending.is_some() {
                     "…"
@@ -122,7 +122,7 @@ impl Ui<'_, '_> {
             (
                 A::RecSony,
                 "rec",
-                if self.m.camera.status_stale {
+                if self.m.camera.status_stale || self.m.camera.status.rec < 0 {
                     "REC ?"
                 } else if self.m.camera.rec_pending.is_some() {
                     "…"

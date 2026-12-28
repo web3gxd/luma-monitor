@@ -72,8 +72,10 @@ pub enum Action {
     Compare,
     Still,
     Record,
+    StopPreview,
     Mic,
     RecSony,
+    StopSony,
     Play,
     Seek,
     Bright,
@@ -178,7 +180,14 @@ impl Transport {
         true
     }
     pub fn recording(&self) -> bool {
-        self.online && !self.status_stale && self.status.rec == 1
+        self.online && !self.status_stale && self.status.recording_state() == Some(true)
+    }
+    pub fn rec_ready(&self) -> bool {
+        self.online
+            && !self.status_stale
+            && !self.busy
+            && self.rec_pending.is_none()
+            && self.status.recording_state().is_some()
     }
     pub fn shutter_ready(&self) -> bool {
         self.online

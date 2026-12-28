@@ -146,6 +146,14 @@ impl App {
             return;
         }
         self.camera.reconnect = None;
+        // A held control must not operate a replacement camera session.
+        if matches!(
+            self.drag.as_ref().and_then(|d| d.control.as_ref()),
+            Some(A::RecSony | A::StopSony | A::Command(_) | A::SetParam(..))
+        ) {
+            self.drag = None;
+            self.m.down = None;
+        }
         self.camera.serial = self.camera.serial.wrapping_add(1);
         self.m.camera.connecting = true;
         #[cfg(windows)]
@@ -227,9 +235,8 @@ impl App {
             return;
         }
         if matches!(cmd, Command::Start | Command::Stop)
-            && (self.m.camera.rec_pending.is_some()
-                || self.m.camera.status_stale
-                || self.m.camera.status.rec < 0)
+            && (!self.m.camera.rec_ready()
+                || self.m.camera.recording() == matches!(cmd, Command::Start))
         {
             return;
         }
@@ -277,8 +284,7 @@ impl App {
         self.m.camera.status_stale = stale;
         let Some(s) = update else { return };
         if let Some((wanted, _)) = self.m.camera.rec_pending
-            && s.rec >= 0
-            && wanted == (s.rec == 1)
+            && (s.recording_state() == Some(wanted) || s.rec == 2)
         {
             self.m.camera.rec_pending = None;
         }

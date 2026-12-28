@@ -228,7 +228,7 @@ def controls(r):
         steps += [["click", f'Select(Camera("{name}"))'], ["click", f'SetParam("{name}", {value})'],
                   ["wait", "idle"]]
     steps += [["wait", "file:status-applied"], 150, ["state", "applied"], ["back"], ["click", "RecSony"], ["wait", "rec"],
-              ["state", "recording"], ["click", "RecSony"], ["wait", "idle"], ["state", "stopped"]]
+              ["state", "recording"], ["click", "StopSony"], ["wait", "idle"], ["state", "stopped"]]
     s = r.run(steps)
     assert len(r.sessions) == 1
     assert r.writes == list(PARAMETERS.values()), r.writes
@@ -285,7 +285,7 @@ def body_controls(r):
 
     steps = LIVE + [
         *sync("started"), ["click", "RecSony"], ["wait", "rec"], ["state", "on"],
-        *sync("stopped"), ["click", "RecSony"], ["wait", "idle"], 350, ["state", "off"],
+        *sync("stopped"), ["click", "StopSony"], ["wait", "idle"], 350, ["state", "off"],
         ["pointer", "down", 432.5, 269], ["pointer", "up", 432.5, 269],
         ["wait", "idle"], ["state", "no-touch"],
     ]
@@ -331,14 +331,14 @@ def busy_status(r):
     steps = LIVE + [["set", "Power", 2], ["click", "RecSony"], ["wait", "rec"],
                     ["capture", "confirmed"], *sync("busy-status"), 4450,
                     ["capture", "uncertain"], *sync("recover-status"), 1450,
-                    ["state", "fresh"], ["click", "RecSony"], ["wait", "idle"], ["state", "off"]]
+                    ["state", "fresh"], ["click", "StopSony"], ["wait", "idle"], ["state", "off"]]
     s = r.run(steps, {"busy-status": lambda: setattr(r, "cut", "status-busy"),
                       "recover-status": lambda: setattr(r, "cut", None)})
     lost = s["recover-status"]
     assert lost["camera"] and not lost["waiting"] and not lost["rec"], "REC must expire independently of JPEGs"
     assert not enabled(lost, "RecSony") and lost["sony"]["stale"]
     assert r.snap["recover-status"].frames - r.snap["busy-status"].frames > 10
-    assert s["fresh"]["rec"] and enabled(s["fresh"], "RecSony")
+    assert s["fresh"]["rec"] and enabled(s["fresh"], "StopSony")
     assert not s["off"]["rec"] and not s["off"]["sony"]["stale"]
     assert len(r.sessions) == 1 and r.controls == [(0xD2C8, 2), (0xD2C8, 1)], r.controls
 

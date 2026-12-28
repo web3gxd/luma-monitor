@@ -268,7 +268,7 @@ impl Ui<'_, '_> {
                     let row = c.row(42.);
                     self.button(
                         part(row, 0, 2),
-                        A::Record,
+                        if rec { A::StopPreview } else { A::Record },
                         if rec { "stop" } else { "rec" },
                         if rec {
                             "Остановить"
