@@ -163,6 +163,10 @@ impl Wia {
 }
 
 impl Transport for Wia {
+    fn link(&self) -> crate::Link {
+        crate::Link::Wia
+    }
+
     fn manages_session(&self) -> bool {
         true
     }

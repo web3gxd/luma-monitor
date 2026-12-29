@@ -77,6 +77,8 @@ impl From<ptpip::Error> for Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Link {
     Usb,
+    #[cfg(windows)]
+    Wia,
     Wifi(Ipv4Addr),
 }
 
@@ -206,8 +208,9 @@ impl Camera {
     pub fn status(&self) -> &Status {
         &self.status
     }
-    /// Last confirmed 0x9209 response, including unchanged status bits.
-    /// A busy camera, a cached read or a preview packet cannot advance this clock.
+    /// Request time of the last successful 0x9209, including unchanged bits.
+    /// Busy, cached reads and preview packets cannot advance this clock. A delayed
+    /// pre-Home response must not be mistaken for the first foreground poll.
     pub fn status_at(&self) -> Instant {
         self.status_at
     }
@@ -245,15 +248,17 @@ impl Camera {
 
     fn read_status(&mut self) -> Result<&Status> {
         let plain = self.plain_status;
+        let mut requested = Instant::now();
         let data = match self.call(0x9209, None, if plain { &[] } else { &[0, 0] }) {
             Err(Error::Ptp(0x201d)) if !plain => {
                 self.plain_status = true;
+                requested = Instant::now();
                 self.call(0x9209, None, &[])?
             }
             result => result?,
         };
         self.status = Status::parse(data).inspect_err(|_| self.cancel.cancel())?;
-        self.status_at = Instant::now();
+        self.status_at = requested;
         if let Some(url) = self.status.url.take() {
             self.device.live_view_url(&url);
         }

@@ -274,7 +274,9 @@ fn run(
                         {
                             return Err(e);
                         }
-                        status = Instant::now() + Duration::from_millis(120);
+                        // Repeated manual-focus or zoom input may bring the next
+                        // poll forward, never postpone a status poll already due.
+                        status = status.min(Instant::now() + Duration::from_millis(120));
                         #[cfg(windows)]
                         if purpose == Purpose::Shutter {
                             file = Instant::now() + Duration::from_millis(40);

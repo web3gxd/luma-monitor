@@ -256,7 +256,7 @@ impl App {
             || self
                 .camera
                 .status_until
-                .is_some_and(|at| at <= Instant::now())
+                .is_none_or(|at| at <= Instant::now())
         {
             return;
         }
@@ -359,6 +359,14 @@ impl App {
                 self.m.camera.online = true;
                 self.m.camera.waiting = true;
                 self.m.camera.hint.clear();
+                #[cfg(windows)]
+                match link {
+                    luma_sony::Link::Usb => {
+                        self.m.camera.hint.push_str("Прямое подключение по USB")
+                    }
+                    luma_sony::Link::Wia => self.m.camera.hint.push_str("USB через Windows WIA"),
+                    luma_sony::Link::Wifi(_) => {}
+                }
                 self.m.warning.clear();
                 self.camera.watchdog = Some(Instant::now() + STALE_AFTER);
                 if self.camera.tries == 0
