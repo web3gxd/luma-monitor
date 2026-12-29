@@ -132,8 +132,11 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_create<'a>(
                 }
                 Output::Released(session) => (10, session as i64, String::new()),
                 Output::UsbStatus(session) => (16, session as i64, String::new()),
-                Output::VideoPermission => (11, 0, String::new()),
-                Output::AudioPermission => (12, 0, String::new()),
+                Output::Permission(access, request) => (
+                    if access == Access::Microphone { 12 } else { 11 },
+                    i64::from(request),
+                    String::new(),
+                ),
                 #[cfg(feature = "qa")]
                 Output::Metrics(s) => (13, 0, s),
                 Output::Cursor(_) | Output::Fullscreen(_) => return,
@@ -255,8 +258,7 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_signal(
             }
         }
         3 => send(id, Event::Back),
-        4 => send(id, Event::Permission(false, arg != 0)),
-        5 => send(id, Event::Permission(true, arg != 0)),
+        4 | 5 => send(id, Event::Permission(arg as u16, op == 4)),
         6 => send(id, Event::Redraw),
         8 => send(id, Event::Expired),
         9 if arg == 46 || (48..=57).contains(&arg) => {

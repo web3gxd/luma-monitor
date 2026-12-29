@@ -329,8 +329,6 @@ impl Bridge {
                         let _ = tx.send(Event::Exported(crate::takes::download(&src, &dst)));
                     });
                 }
-                Output::AudioPermission => self.send(Event::Permission(true, true)),
-                Output::VideoPermission => self.send(Event::Permission(false, true)),
                 #[cfg(feature = "qa")]
                 Output::Metrics(s) => {
                     if let Some(q) = &self.qa {

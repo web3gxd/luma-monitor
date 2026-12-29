@@ -48,7 +48,8 @@ pub enum Event {
     Back,
     Browse(u64, Browse, std::result::Result<Vec<PathBuf>, String>),
     Exported(std::result::Result<String, String>),
-    Permission(bool, bool),
+    #[cfg(target_os = "android")]
+    Permission(u16, bool),
     #[cfg(target_os = "android")]
     VideoDocument(u64, std::os::fd::OwnedFd),
     #[cfg(target_os = "android")]
@@ -100,6 +101,7 @@ struct Playback {
     serial: u64,
     browsing: bool,
     input_pending: bool,
+    permission: Option<(u16, Access)>,
     started: Option<Instant>,
     rec: Option<Recorder>,
     target: Option<PathBuf>,
@@ -363,19 +365,10 @@ impl App {
                 }
             }
             Event::Exported(result) => self.exported(result),
-            Event::Permission(mic, granted) => {
-                if !granted {
-                    self.notify(if mic {
-                        "Микрофон недоступен"
-                    } else {
-                        "Нет доступа к видеовходам"
-                    });
-                } else if self.foreground() {
-                    if mic {
-                        self.start_recording();
-                    } else {
-                        self.list_inputs();
-                    }
+            #[cfg(target_os = "android")]
+            Event::Permission(request, granted) => {
+                if let Some((_, access)) = self.media.permission.take_if(|p| p.0 == request) {
+                    self.permission_result(access, granted);
                 }
             }
             #[cfg(target_os = "android")]

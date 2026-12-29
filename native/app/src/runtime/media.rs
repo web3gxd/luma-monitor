@@ -10,7 +10,7 @@ use std::{
 
 type Reply<T> = std::result::Result<T, String>;
 pub enum Report {
-    Inputs(Reply<Vec<InputDevice>>),
+    Inputs(u64, Reply<Vec<InputDevice>>),
     Input(u64, Reply<VideoInput>),
     Open(u64, Reply<Asset>),
     Record(Reply<(Recorder, PathBuf)>),
@@ -104,6 +104,8 @@ impl App {
             self.host(Output::CancelBrowse);
         }
         self.media.browsing = false;
+        self.media.permission = None;
+        self.media.input_pending = false;
         self.media.serial = (self.media.serial % (i64::MAX as u64 >> 2)) + 1;
         self.media.serial
     }
@@ -199,7 +201,6 @@ impl App {
         self.m.media.duration = 0.;
         self.m.media.playing = false;
         self.m.source = source;
-        self.media.input_pending = false;
         self.m.reading = Default::default();
         self.gpu.invalidate();
         self.feedback_at = None;
@@ -282,15 +283,59 @@ impl App {
             self.dirty = true;
         }
     }
-    pub(super) fn list_inputs(&self) {
-        job(&self.tx, || Report::Inputs(VideoInput::list()));
+    pub(super) fn request_access(&mut self, access: Access) {
+        if !self.foreground() || self.closing || self.media.permission.is_some() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            // A result can arrive on a replacement Activity. Keep request codes
+            // distinct across instances and never let a cancelled tap start REC.
+            use std::sync::atomic::AtomicU16;
+            static NEXT: AtomicU16 = AtomicU16::new(0);
+            let request = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.media.permission = Some((request, access));
+            self.host(Output::Permission(access, request));
+        }
+        #[cfg(windows)]
+        self.permission_result(access, true);
+    }
+    pub(super) fn permission_result(&mut self, access: Access, granted: bool) {
+        if !self.foreground() || self.closing {
+            return;
+        }
+        if !granted {
+            self.notify(match access {
+                Access::Microphone => "Микрофон недоступен",
+                Access::VideoInputs => "Нет доступа к видеовходам",
+            });
+        } else if access == Access::Microphone {
+            if self.m.media.mic {
+                self.start_recording();
+            }
+        } else if self.m.page == Some(Page::Sources) && !self.media.input_pending {
+            let serial = self.next_media_job();
+            self.media.input_pending = true;
+            job(&self.tx, move || Report::Inputs(serial, VideoInput::list()));
+        }
     }
     pub(super) fn cancel_input(&mut self) {
+        self.media.permission = None;
         if self.media.input_pending {
             self.next_media_job();
-            self.media.input_pending = false;
             self.m.camera.hint.clear();
         }
+    }
+    fn accept_input(&mut self, serial: u64) -> bool {
+        if self.media.serial != serial || !self.media.input_pending {
+            return false;
+        }
+        self.media.input_pending = false;
+        self.foreground()
+            && !self.closing
+            && self.m.page == Some(Page::Sources)
+            && !self.m.media.recording
+            && !self.m.media.changing
     }
     pub(super) fn open_input(&mut self, id: usize) {
         if self.m.media.recording || self.m.media.changing || self.m.page != Some(Page::Sources) {
@@ -410,9 +455,17 @@ impl App {
     }
     pub(super) fn media_report(&mut self, report: Report) {
         match report {
-            Report::Inputs(result) => {
+            Report::Inputs(id, result) => {
+                if !self.accept_input(id) {
+                    return;
+                }
                 match result {
                     Ok(list) => {
+                        // A refreshed list can put a different device under a held tap.
+                        if matches!(self.m.down, Some(A::VideoInput(_))) {
+                            self.m.down = None;
+                            self.drag = None;
+                        }
                         self.m.camera.inputs = list.into_iter().map(|d| (d.id, d.name)).collect();
                         self.m.camera.hint = if self.m.camera.inputs.is_empty() {
                             "Нет доступных устройств"
@@ -426,14 +479,7 @@ impl App {
                 self.dirty = true;
             }
             Report::Input(id, result) => {
-                if self.media.serial != id || !self.foreground() {
-                    return;
-                }
-                self.media.input_pending = false;
-                if self.m.page != Some(Page::Sources)
-                    || self.m.media.recording
-                    || self.m.media.changing
-                {
+                if !self.accept_input(id) {
                     return;
                 }
                 match result {
@@ -656,6 +702,7 @@ impl App {
         });
     }
     pub(super) fn stop_recording(&mut self) {
+        self.media.permission.take_if(|p| p.1 == Access::Microphone);
         self.media.stop = true;
         let Some(rec) = self.media.rec.take() else {
             return;

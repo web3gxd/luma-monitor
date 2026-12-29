@@ -6,6 +6,12 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 use wgpu::{Instance, Surface, SurfaceTargetUnsafe};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Microphone,
+    VideoInputs,
+}
+
 #[allow(dead_code)] // Some system capabilities are platform-specific.
 pub enum Output {
     Quit,
@@ -25,8 +31,8 @@ pub enum Output {
     Released(u64),
     #[cfg(target_os = "android")]
     UsbStatus(u64),
-    AudioPermission,
-    VideoPermission,
+    #[cfg(target_os = "android")]
+    Permission(Access, u16),
     #[cfg(feature = "qa")]
     Metrics(String),
 }

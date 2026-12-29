@@ -257,14 +257,16 @@ public final class NativeActivity extends Activity implements SurfaceHolder.Call
         }
     }
 
-    private void ask(boolean mic) {
+    private void ask(boolean mic, int request) {
         String permission = mic ? Manifest.permission.RECORD_AUDIO : Manifest.permission.CAMERA;
-        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) signal(id, mic ? 5 : 4, 1);
-        else requestPermissions(new String[]{permission}, mic ? 5 : 4);
+        if (!started || !attached) signal(id, 5, request);
+        else if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) signal(id, 4, request);
+        else requestPermissions(new String[]{permission}, request);
     }
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] grant) {
         super.onRequestPermissionsResult(code, names, grant);
-        if (code == 4 || code == 5) signal(id, code, grant.length > 0 && grant[0] == PackageManager.PERMISSION_GRANTED ? 1 : 0);
+        boolean granted = started && attached && grant.length == 1 && grant[0] == PackageManager.PERMISSION_GRANTED;
+        signal(id, granted ? 4 : 5, code);
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -303,7 +305,7 @@ public final class NativeActivity extends Activity implements SurfaceHolder.Call
                 case 7 -> files.export(new File(data));
                 case 8, 9, 17 -> access.prepare(arg, op != 9, op == 17);
                 case 16 -> access.drain(arg);
-                case 11, 12 -> ask(op == 12);
+                case 11, 12 -> ask(op == 12, (int) arg);
                 case 13 -> { if (BuildConfig.DEBUG) trace(data); }
             }
         });

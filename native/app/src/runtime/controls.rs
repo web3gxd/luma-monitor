@@ -153,7 +153,7 @@ impl App {
                     self.notify(e.to_string());
                 }
             }
-            A::Devices => self.host(Output::VideoPermission),
+            A::Devices => self.request_access(Access::VideoInputs),
             A::VideoInput(i) => self.open_input(i),
             A::Browse(kind) => self.browse(kind),
             A::Take(i) => {
@@ -218,13 +218,14 @@ impl App {
                 if !self.m.can_record() {
                     self.notify("Для записи нужен активный видеопоток");
                 } else if self.m.media.mic {
-                    self.host(Output::AudioPermission);
+                    self.request_access(Access::Microphone);
                 } else {
                     self.start_recording();
                 }
             }
             A::Mic => {
                 if self.m.can_configure_rec() {
+                    self.media.permission = None;
                     self.m.media.mic = !self.m.media.mic;
                     self.notify(if self.m.media.mic {
                         "При старте записи включится микрофон"
