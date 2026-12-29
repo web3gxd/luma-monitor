@@ -79,6 +79,15 @@ fn paths(d: &str) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LUMA_SOURCE_REVISION");
+    let revision = env::var("LUMA_SOURCE_REVISION")
+        .ok()
+        .filter(|s| {
+            let hash = s.strip_suffix('+').unwrap_or(s);
+            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .unwrap_or_else(|| "local".into());
+    println!("cargo:rustc-env=LUMA_BUILD_REVISION={revision}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows::embed(&out);

@@ -10,12 +10,25 @@ $profile = if ($QA) { 'qa' } else { 'release' }
 $extra = @()
 if ($Offline) { $extra += '--offline' }
 if ($QA) { $extra += '--features','qa' }
-$envKeys = 'PATH','JAVA_HOME','CARGO_BUILD_JOBS','CARGO_TARGET_DIR',
+$envKeys = 'PATH','JAVA_HOME','CARGO_BUILD_JOBS','CARGO_TARGET_DIR','LUMA_SOURCE_REVISION',
     'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS','CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER',
     'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS','CC_aarch64_linux_android','AR_aarch64_linux_android'
 $before = @{}
 foreach ($key in $envKeys) { $before[$key] = [Environment]::GetEnvironmentVariable($key) }
 
+function Get-LumaSourceRevision {
+    # Never label a source archive with the revision of an enclosing repository.
+    if (!(Test-Path -LiteralPath "$root/.git") -or !(Get-Command git.exe -ErrorAction SilentlyContinue)) {
+        return 'local'
+    }
+    $head = & git.exe -C $root rev-parse --verify HEAD
+    if ($LASTEXITCODE -or $head -notmatch '^[0-9a-f]{40,64}$') { return 'local' }
+    $changes = & git.exe -C $root status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE) { return 'local' }
+    $revision = $head.Substring(0, 8)
+    if ($changes) { return "$revision+" }
+    return $revision
+}
 function Invoke-NativeCargo {
     & cargo.exe @args --locked --manifest-path "$PSScriptRoot/Cargo.toml" @extra
     if ($LASTEXITCODE) { throw "Cargo failed ($LASTEXITCODE)" }
@@ -70,7 +83,7 @@ function Publish-NativeBuild([string]$Stage) {
         $flags = @()
         if ($AndroidOnly) { $flags += '--android-only' }
         if ($WindowsOnly) { $flags += '--windows-only' }
-        & python.exe -B "$root/tests/native_packages.py" --release $Stage @flags
+        & python.exe -B "$root/tests/native_packages.py" --release $Stage --revision $env:LUMA_SOURCE_REVISION @flags
         if ($LASTEXITCODE) { throw 'Native package verification failed before publication' }
     }
     if ((Split-Path -Parent $dest) -ne $releases -or (Split-Path -Parent $Stage) -ne $build -or
@@ -97,6 +110,8 @@ try {
         $env:PATH = "$($bin.DirectoryName);$env:PATH"
     }
     if (!$env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '2' }
+    $env:LUMA_SOURCE_REVISION = Get-LumaSourceRevision
+    Write-Host "LUMA Native $version ($env:LUMA_SOURCE_REVISION)"
     $build = New-LocalFolder "$root/build"
     $bundle = New-LocalFolder "$build/one-apk/$profile"
     if (!$QA) { $stage = New-LocalFolder "$build/native-$version-$([guid]::NewGuid())" }
@@ -156,7 +171,12 @@ try {
         if ($LASTEXITCODE) { throw "Gradle failed ($LASTEXITCODE)" }
         if (!$QA) { Copy-Item -LiteralPath "$PSScriptRoot/android/build/outputs/apk/release/luma-native-release.apk" -Destination "$stage/$name.apk" }
     }
-    if (!$QA) { Publish-NativeBuild $stage }
+    if (!$QA) {
+        if ((Get-LumaSourceRevision) -ne $env:LUMA_SOURCE_REVISION) {
+            throw "Source revision changed during compilation. Previous release retained."
+        }
+        Publish-NativeBuild $stage
+    }
 } finally {
     foreach ($key in $envKeys) { [Environment]::SetEnvironmentVariable($key,$before[$key]) }
 }

@@ -124,9 +124,11 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_create<'a>(
                     String::new(),
                 ),
                 Output::Export(p) => (7, 0, p.to_string_lossy().into_owned()),
-                Output::Prepare(session, Endpoint::Usb, recovery) => {
-                    (if recovery { 17 } else { 8 }, session as i64, String::new())
-                }
+                Output::Prepare(session, Endpoint::Usb, recovery) => (
+                    if recovery { 17 } else { 8 },
+                    session as i64,
+                    crate::BUILD_LABEL.to_owned(),
+                ),
                 Output::Prepare(session, Endpoint::Wifi(_), _) => {
                     (9, session as i64, String::new())
                 }

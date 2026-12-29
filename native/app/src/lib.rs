@@ -14,6 +14,12 @@ pub mod ui;
 pub mod view;
 pub const RESOLVE: &[u8; 33 * 33 * 33 * 3] =
     include_bytes!(concat!(env!("OUT_DIR"), "/resolve.rgb"));
+pub(crate) const BUILD_LABEL: &str = concat!(
+    "LUMA Native ",
+    env!("CARGO_PKG_VERSION"),
+    " · ",
+    env!("LUMA_BUILD_REVISION")
+);
 pub const DEMO: &[u8] = include_bytes!("../../../web/teton.jpg");
 
 mod camera;

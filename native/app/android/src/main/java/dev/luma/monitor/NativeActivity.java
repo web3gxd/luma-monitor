@@ -303,7 +303,10 @@ public final class NativeActivity extends Activity implements SurfaceHolder.Call
                 case 14 -> files.cancelImport();
                 case 15 -> pasteAddress();
                 case 7 -> files.export(new File(data));
-                case 8, 9, 17 -> access.prepare(arg, op != 9, op == 17);
+                case 8, 9, 17 -> {
+                    if (op == 8) android.util.Log.i("LumaUSB", data);
+                    access.prepare(arg, op != 9, op == 17);
+                }
                 case 16 -> access.drain(arg);
                 case 11, 12 -> ask(op == 12, (int) arg);
                 case 13 -> { if (BuildConfig.DEBUG) trace(data); }

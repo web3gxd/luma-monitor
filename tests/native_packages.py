@@ -18,6 +18,10 @@ def check_native(blob):
     lut = base64.b64decode(data, validate=True)
     assert len(lut) == 33**3*3 and lut in blob, "Resolve calibration missing or changed"
     assert (ROOT / "web/teton.jpg").read_bytes() in blob, "Demo image missing"
+    label = "LUMA Native 1.0.0 · ".encode()
+    match = re.search(re.escape(label) + rb"([0-9a-f]{8}[+]?|local)", blob)
+    assert match, "Missing source revision"
+    return match.group(1).decode("ascii")
 
 
 def check_desktop(directory):
@@ -27,7 +31,7 @@ def check_desktop(directory):
     assert exe[:2] == b"MZ" and exe[pe:pe+6] == b"PE\0\0\x64\x86"
     assert unpack_from("<H", exe, pe + 24 + 68)[0] == 2, "Not a GUI executable"
     assert "LUMA Monitor Native".encode("utf-16le") in exe and b"PerMonitorV2" in exe
-    check_native(exe)
+    revision = check_native(exe)
     for dll in (b"vcruntime140.dll", b"vcruntime140_1.dll", b"msvcp140.dll", b"jvm.dll"):
         assert dll not in exe.lower(), f"Not a standalone Windows build: {dll!r}"
     assert b"wgpu" in (folder / "THIRD-PARTY.txt").read_bytes()
@@ -49,7 +53,8 @@ def check_desktop(directory):
         assert sorted(files) == sorted(NAME + "/" + p for p in expected)
         for p in files:
             assert portable.read(p) == (directory / p).read_bytes(), p
-    print("PASS Windows x64, native resources, exact ZIP, Lightroom plugin, Resolve")
+    print("PASS Windows x64, native resources, exact ZIP, Lightroom plugin, Resolve", revision)
+    return revision
 
 
 def check_mobile(directory):
@@ -70,28 +75,34 @@ def check_mobile(directory):
         assert apk.read("assets/LICENSE") == (ROOT / "LICENSE").read_bytes()
         so = apk.read(images[0])
         check_arm64(so)
-        check_native(so)
+        revision = check_native(so)
         source = (ROOT / "native/app/src/android.rs").read_text(encoding="utf-8")
         symbols = re.findall(r"fn (Java_dev_luma_monitor_NativeActivity_(\w+))", source)
         assert len(symbols) > 5
         for symbol, method in symbols:
             assert symbol.encode() + b"\0" in so and method.encode() in dex, method
-        print("PASS signed ARM64, 16 KiB, no WebView, JNI, Resolve", len(dex), "DEX bytes")
+        print("PASS signed ARM64, 16 KiB, no WebView, JNI, Resolve", len(dex), "DEX bytes", revision)
+        return revision
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, default=ROOT / "release/1.0.0")
+    parser.add_argument("--revision", help="Expected short source revision in the selected binaries")
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument("--windows-only", action="store_true")
     selected.add_argument("--android-only", action="store_true")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Enable Python assertions")
+    revisions = set()
     if not args.android_only:
-        check_desktop(args.release)
+        revisions.add(check_desktop(args.release))
     if not args.windows_only:
-        check_mobile(args.release)
+        revisions.add(check_mobile(args.release))
+    assert len(revisions) == 1, f"Windows and Android builds differ: {revisions}"
+    if args.revision:
+        assert revisions == {args.revision}, f"Expected {args.revision}, found {revisions}"
     remaining = {name for name in (f"{NAME} Windows.zip", f"{NAME}.apk") if (args.release / name).is_file()}
     for entry in (args.release / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         digest, name = entry.split("  ", 1)
