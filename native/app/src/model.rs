@@ -182,21 +182,21 @@ impl Transport {
     pub fn recording(&self) -> bool {
         self.online && !self.status_stale && self.status.recording_state() == Some(true)
     }
+    pub fn controls_ready(&self) -> bool {
+        self.online && !self.status_stale && !self.busy
+    }
     pub fn rec_ready(&self) -> bool {
-        self.online
-            && !self.status_stale
-            && !self.busy
+        self.controls_ready()
             && self.rec_pending.is_none()
             && self.status.recording_state().is_some()
     }
     pub fn shutter_ready(&self) -> bool {
-        self.online
-            && !self.status_stale
-            && !self.busy
-            && self.status.can_take_photo()
-            && self.rec_pending.is_none()
+        self.controls_ready() && self.status.can_take_photo() && self.rec_pending.is_none()
     }
     pub fn telemetry(&self) -> String {
+        if self.status_stale {
+            return String::new();
+        }
         ["mode", "shutter", "aperture", "iso", "ev", "focus"]
             .iter()
             .filter_map(|&id| {
@@ -212,20 +212,36 @@ impl Transport {
             .collect::<Vec<_>>()
             .join("   ")
     }
+    pub fn alert(&self) -> Option<String> {
+        if !self.online || self.status_stale {
+            return None;
+        }
+        let battery = self.status.battery;
+        let low = (0..=10).contains(&battery);
+        match (self.status.heat > 0, low) {
+            (true, true) => Some(format!("НАГРЕВ · {battery}%")),
+            (true, false) => Some("НАГРЕВ SONY".into()),
+            (false, true) => Some(format!("SONY · {battery}%")),
+            (false, false) => None,
+        }
+    }
     pub fn battery(&self) -> String {
         if !self.online {
             return String::new();
         }
+        if self.status_stale {
+            return "Жду данные Sony".into();
+        }
         let s = &self.status;
         let mut labels = vec![];
+        if s.heat > 0 {
+            labels.push("Нагрев".into());
+        }
         if (0..=100).contains(&s.battery) {
             labels.push(format!("{}%", s.battery));
         }
         if s.seconds > 0 {
             labels.push(format!("SD {}", timecode(s.seconds as f64)));
-        }
-        if s.heat > 0 {
-            labels.push("Нагрев".into());
         }
         labels.join(" · ")
     }
@@ -494,7 +510,7 @@ impl Model {
         Ok(())
     }
     pub fn can_focus(&self) -> bool {
-        self.camera.online
+        self.camera.controls_ready()
             && !self.camera.waiting
             && !self.clean
             && !self.compare

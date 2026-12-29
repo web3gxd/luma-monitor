@@ -38,6 +38,9 @@ impl App {
         self.changed();
     }
     fn select(&mut self, sel: Selector) {
+        if matches!(sel, Selector::Camera(_)) && !self.m.camera.controls_ready() {
+            return;
+        }
         self.m.selector = Some(sel);
         let (len, index) = self.m.choices(sel);
         self.m.key_choice = None;

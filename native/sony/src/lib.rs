@@ -306,7 +306,9 @@ impl Camera {
     /// Returns the last observed status, never an optimistic update. Poll to confirm changes.
     pub fn command(&mut self, queued: Queued) -> Result<&Status> {
         self.cancel.validate(&queued)?;
-        let epoch = queued.epoch;
+        if self.status_at.elapsed() >= STALE_AFTER {
+            return Err(Error::Rejected("Дождись обновления статуса Sony"));
+        }
         match queued.command {
             Command::Start | Command::Stop => {
                 self.refresh()?;
@@ -314,11 +316,11 @@ impl Camera {
                 if self.status.recording_state() != Some(!start) {
                     return Err(Error::Rejected("Проверь статус REC на Sony"));
                 }
-                self.cancel.check_epoch(epoch)?;
+                self.cancel.validate(&queued)?;
                 self.control(0xd2c8, if start { 2 } else { 1 })?;
             }
             Command::Af => {
-                let _guard = self.cancel.protect_release(epoch)?;
+                let _guard = self.cancel.protect_release(&queued)?;
                 self.pulse(0xd2c1, 2, 1, 320)?;
             }
             Command::Photo | Command::CardPhoto | Command::TetherPhoto => {
@@ -338,17 +340,17 @@ impl Camera {
                 if !self.status.can_take_photo() {
                     return Err(Error::Rejected("Выбери режим фото и проверь карту памяти"));
                 }
-                let _guard = self.cancel.protect_release(epoch)?;
+                let _guard = self.cancel.protect_release(&queued)?;
                 let result = self.control(0xd2c1, 2).and_then(|_| {
                     thread::sleep(Duration::from_millis(260));
-                    self.cancel.check_epoch(epoch)?;
+                    self.cancel.validate(&queued)?;
                     self.pulse(0xd2c2, 2, 1, 100)
                 });
                 self.release(0xd2c1, 1, result)?;
             }
             Command::Mf(value) => self.control(0xd2d1, value)?,
             Command::Zoom(value) => {
-                let _guard = self.cancel.protect_release(epoch)?;
+                let _guard = self.cancel.protect_release(&queued)?;
                 self.pulse(0xd2dd, value, 0, 240)?;
             }
             Command::Tap(x, y) => {
@@ -359,13 +361,13 @@ impl Camera {
                 self.call(0x9207, Some(&xy.to_le_bytes()), &[0xd2e4])?;
             }
             Command::Cancel => {
-                let _guard = self.cancel.protect_release(epoch)?;
+                let _guard = self.cancel.protect_release(&queued)?;
                 self.pulse(0xd2e5, 2, 1, 50)?;
             }
-            Command::Set(name, value) => {
+            Command::Set(ref name, value) => {
                 self.refresh()?;
-                let (code, width) = self.status.writable(&name, value)?;
-                self.cancel.check_epoch(epoch)?;
+                let (code, width) = self.status.writable(name, value)?;
+                self.cancel.validate(&queued)?;
                 self.call(0x9205, Some(&value.to_le_bytes()[..width]), &[code])?;
             }
         }

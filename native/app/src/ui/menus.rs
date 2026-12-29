@@ -580,6 +580,13 @@ impl Ui<'_, '_> {
     }
     fn camera(&mut self, c: &mut Column) {
         let cam = &self.m.camera;
+        if !cam.online || cam.status_stale {
+            self.para(
+                c,
+                "Жду данные Sony. Управление вернётся после обновления статуса.",
+            );
+            return;
+        }
         let s = &cam.status;
         let mut state = format!("ZV-E10   ·   {}", cam.battery());
         if s.dest == 1 {

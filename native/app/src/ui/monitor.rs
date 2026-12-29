@@ -1,12 +1,16 @@
 use super::*;
 impl Ui<'_, '_> {
-    pub(super) fn sony_title(&self) -> String {
-        match &self.m.source {
-            Source::Sony(Endpoint::Usb) if self.m.camera.online => "ZV-E10 · USB".into(),
-            Source::Sony(_) if self.m.camera.online => "ZV-E10 · Wi-Fi".into(),
-            _ if self.m.camera.connecting => "Соединение…".into(),
-            _ => "Подключить Sony".into(),
+    pub(super) fn sony_title(&self) -> (String, Style) {
+        if let Some(alert) = self.m.camera.alert() {
+            return (alert, Caution);
         }
+        let title = match &self.m.source {
+            Source::Sony(Endpoint::Usb) if self.m.camera.online => "ZV-E10 · USB",
+            Source::Sony(_) if self.m.camera.online => "ZV-E10 · Wi-Fi",
+            _ if self.m.camera.connecting => "Соединение…",
+            _ => "Подключить Sony",
+        };
+        (title.into(), if self.m.camera.online { On } else { Main })
     }
     pub(super) fn rec_style(&self) -> Style {
         if !self.m.camera.rec_ready() {
@@ -55,12 +59,13 @@ impl Ui<'_, '_> {
             );
             x += 97.;
         }
+        let (title, connection) = self.sony_title();
         self.button(
             rect(x, 13., 182., 36.),
             A::Open(Page::Sources),
             "connect",
-            &self.sony_title(),
-            if self.m.camera.online { On } else { Main },
+            &title,
+            connection,
         );
         x += 190.;
         #[cfg(windows)]

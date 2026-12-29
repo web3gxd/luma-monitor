@@ -75,6 +75,7 @@ struct Stream {
     first_usb_error: Option<String>,
     watchdog: Option<Instant>,
     status_until: Option<Instant>,
+    status_since: Option<Instant>,
     rate: bool,
     focus_pending: bool,
     packet: Option<Vec<u8>>,
@@ -399,6 +400,12 @@ impl App {
     fn visibility(&mut self, on: bool) {
         if self.visible == on {
             return;
+        }
+        // The last pre-Home status may arrive after the window has returned.
+        // Keep camera controls locked until the worker's foreground poll.
+        if on && self.camera.worker.is_some() && !self.background_recording() {
+            self.camera.status_since = Some(Instant::now());
+            self.expire_status();
         }
         self.visible = on;
         #[cfg(windows)]

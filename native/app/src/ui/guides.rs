@@ -141,7 +141,10 @@ impl Ui<'_, '_> {
                 fg,
             );
         };
-        if osd || self.m.source == Source::Demo || self.m.frozen || self.m.camera.waiting {
+        let c = &self.m.camera;
+        let alert = if mobile { c.alert() } else { None };
+        let keep_badge = self.m.source == Source::Demo || self.m.frozen || c.waiting;
+        if keep_badge || (osd && alert.is_none()) {
             tag(
                 &mut self.g,
                 area.min,
@@ -152,7 +155,17 @@ impl Ui<'_, '_> {
                 area.width() * 0.49,
             );
         }
-        let c = &self.m.camera;
+        if let Some(label) = alert {
+            tag(
+                &mut self.g,
+                area.min + vec2(0., if keep_badge { 26. } else { 0. }),
+                false,
+                &label,
+                INK,
+                rgb(134, 74, 8),
+                area.width() * 0.49,
+            );
+        }
         let lost = c.status_stale && c.status.rec >= 0;
         let badge = c.online && (lost || matches!(c.status.rec, 1 | 2));
         if badge {

@@ -76,7 +76,39 @@ impl App {
             self.fresh = false;
         }
     }
+    fn clear_camera_input(&mut self) {
+        self.camera.focus_pending = false;
+        self.m.focus = None;
+        if matches!(self.m.selector, Some(Selector::Camera(_))) {
+            self.m.selector = None;
+            self.m.key_choice = None;
+            self.m.list_scroll = 0.;
+        }
+        if self.drag.as_ref().is_some_and(|d| {
+            d.focus.is_some()
+                || matches!(
+                    d.control,
+                    Some(
+                        A::RecSony
+                            | A::StopSony
+                            | A::Command(_)
+                            | A::SetParam(..)
+                            | A::Select(Selector::Camera(_))
+                    )
+                )
+        }) {
+            self.drag = None;
+            self.m.down = None;
+        }
+    }
+    pub(super) fn expire_status(&mut self) {
+        self.camera.status_until = None;
+        self.m.camera.status_stale = self.m.camera.online;
+        self.clear_camera_input();
+        self.dirty = true;
+    }
     pub(super) fn disconnect(&mut self) {
+        self.clear_camera_input();
         self.drop_packet();
         self.camera.watchdog = None;
         self.camera.status_until = None;
@@ -105,7 +137,6 @@ impl App {
         c.status_stale = false;
         c.status = Status::default();
         c.hint.clear();
-        self.m.focus = None;
         self.dirty = true;
     }
     pub(super) fn connect(&mut self, endpoint: Endpoint) {
@@ -146,14 +177,8 @@ impl App {
             return;
         }
         self.camera.reconnect = None;
-        // A held control must not operate a replacement camera session.
-        if matches!(
-            self.drag.as_ref().and_then(|d| d.control.as_ref()),
-            Some(A::RecSony | A::StopSony | A::Command(_) | A::SetParam(..))
-        ) {
-            self.drag = None;
-            self.m.down = None;
-        }
+        self.clear_camera_input();
+        self.camera.status_since = None;
         self.camera.serial = self.camera.serial.wrapping_add(1);
         self.m.camera.connecting = true;
         #[cfg(windows)]
@@ -220,7 +245,13 @@ impl App {
         }
     }
     pub(super) fn send_camera(&mut self, cmd: Command, purpose: Purpose) {
-        if !self.foreground() || !self.m.camera.online || self.m.camera.busy || self.camera.stopping
+        if !self.foreground()
+            || self.camera.stopping
+            || !self.m.camera.controls_ready()
+            || self
+                .camera
+                .status_until
+                .is_some_and(|at| at <= Instant::now())
         {
             return;
         }
@@ -278,18 +309,26 @@ impl App {
             self.host(Output::UsbStatus(self.camera.serial));
         }
         let until = confirmed + STALE_AFTER;
-        let stale = until <= Instant::now();
-        self.camera.status_until = (!stale).then_some(until);
-        self.dirty |= stale != self.m.camera.status_stale;
-        self.m.camera.status_stale = stale;
-        let Some(s) = update else { return };
-        if let Some((wanted, _)) = self.m.camera.rec_pending
-            && (s.recording_state() == Some(wanted) || s.rec == 2)
-        {
-            self.m.camera.rec_pending = None;
+        if until <= Instant::now() || self.camera.status_since.is_some_and(|t| confirmed < t) {
+            self.expire_status();
+        } else {
+            self.camera.status_since = None;
+            self.camera.status_until = Some(until);
+            self.dirty |= self.m.camera.status_stale;
+            self.m.camera.status_stale = false;
         }
-        self.m.camera.status = s;
-        self.dirty = true;
+        if let Some(s) = update {
+            self.m.camera.status = s;
+            self.dirty = true;
+        }
+        let c = &mut self.m.camera;
+        if !c.status_stale
+            && let Some((wanted, _)) = c.rec_pending
+            && (c.status.recording_state() == Some(wanted) || c.status.rec == 2)
+        {
+            c.rec_pending = None;
+            self.dirty = true;
+        }
     }
     pub(super) fn sony_report(&mut self, id: u64, result: Report) {
         #[cfg(windows)]
@@ -420,13 +459,13 @@ impl App {
                 self.camera.watchdog = None;
                 self.drop_packet();
                 self.stop_recording();
+                self.clear_camera_input();
                 let c = &mut self.m.camera;
                 let retry = (c.online || self.camera.tries > 0)
                     && self.camera.tries < 3
                     && self.camera.desired.is_some();
                 c.online = false;
                 c.connecting = retry;
-                self.camera.focus_pending = false;
                 self.m.frozen = false;
                 c.busy = false;
                 c.waiting = retry;
@@ -464,7 +503,6 @@ impl App {
                         c.hint = format!("{first}. Повторное подключение · {}", c.hint);
                     }
                 }
-                self.m.focus = None;
                 if !retry && let Some(detail) = detail {
                     c.hint.push_str(" · ");
                     c.hint.push_str(&detail);
@@ -505,9 +543,7 @@ impl App {
             self.notify("Sony не подтвердила команду REC. Проверь экран камеры");
         }
         if self.camera.status_until.is_some_and(|at| at <= now) {
-            self.camera.status_until = None;
-            self.m.camera.status_stale = self.m.camera.online;
-            self.dirty = true;
+            self.expire_status();
         }
         if self.camera.watchdog.is_some_and(|at| at <= now) {
             self.camera.watchdog = Some(now + STALE_AFTER);

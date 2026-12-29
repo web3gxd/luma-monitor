@@ -54,6 +54,7 @@ enum Style {
     Field,
     Off,
     Record,
+    Caution,
     Red,
 }
 impl Style {
@@ -217,6 +218,7 @@ impl Ui<'_, '_> {
             Tile => (INK, PANEL, rgb(39, 42, 46)),
             Field => (INK, FILL, rgb(57, 61, 64)),
             Record => (INK, FILL, alpha(RED, 128)),
+            Caution => (INK, rgb(134, 74, 8), rgb(215, 136, 42)),
             Red => (INK, rgb(185, 27, 44), rgb(205, 42, 57)),
             Off => (
                 rgb(106, 111, 113),
@@ -233,6 +235,7 @@ impl Ui<'_, '_> {
                 bg = match style {
                     Main => rgb(227, 255, 158),
                     Red => rgb(214, 32, 49),
+                    Caution => rgb(154, 87, 12),
                     On => alpha(LIME, 50),
                     _ => {
                         if down {

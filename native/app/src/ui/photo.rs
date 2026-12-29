@@ -20,13 +20,13 @@ impl Ui<'_, '_> {
         );
         self.g.line(pos2(101., 26.), pos2(101., 46.), 1., LINE);
         let sony = self.m.camera.online;
-        let title = self.sony_title();
+        let (title, connection) = self.sony_title();
         self.button(
             rect(107., 19., if sony { 112. } else { 61. }, 34.),
             A::Open(Page::Sources),
             "",
             if sony { &title } else { "Sony" },
-            Style::on(sony),
+            if sony { connection } else { Plain },
         );
         let x = if sony { 222. } else { 172. };
         let folder = &s.data.folder;
@@ -144,6 +144,8 @@ impl Ui<'_, '_> {
                 "Ожидаю новые кадры".into()
             } else if !sony {
                 "Просмотр папки".into()
+            } else if self.m.camera.status_stale {
+                "Жду данные Sony".into()
             } else if status.dest != 17 {
                 "Для передачи выбери PC + Camera на Sony".into()
             } else {
@@ -305,7 +307,7 @@ impl Ui<'_, '_> {
             self.group(z);
             let keys = ["shutter", "aperture", "iso", "wb", "ev"];
             let mut x = z.left() + 11.;
-            let changes = self.m.camera.busy;
+            let cam = &self.m.camera;
             let unit = (cam_width - 178.) / units;
             for &key in &keys[..fast_count] {
                 let width = unit
@@ -329,8 +331,12 @@ impl Ui<'_, '_> {
                     self.dropdown(
                         rect(x, z.top() + 33., width - 5., 29.),
                         Camera(key),
-                        &format_value(key, setting.value),
-                        Field.enabled(!changes && !setting.choices.is_empty()),
+                        &if cam.status_stale {
+                            "—".into()
+                        } else {
+                            format_value(key, setting.value)
+                        },
+                        Field.enabled(cam.controls_ready() && !setting.choices.is_empty()),
                     );
                 }
                 x += width;

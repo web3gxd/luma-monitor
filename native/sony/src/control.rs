@@ -4,6 +4,7 @@ use std::net::{Shutdown, TcpStream};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -76,7 +77,8 @@ impl FromStr for Command {
 #[derive(Debug)]
 pub struct Queued {
     owner: Weak<State>,
-    pub(crate) epoch: u64,
+    epoch: u64,
+    until: Instant,
     pub(crate) command: Command,
 }
 
@@ -106,6 +108,7 @@ impl Cancel {
         Queued {
             owner: Arc::downgrade(&self.0),
             epoch: self.epoch(),
+            until: Instant::now() + crate::STALE_AFTER,
             command,
         }
     }
@@ -216,27 +219,26 @@ impl Cancel {
         epoch & MODE != SUSPENDED && self.epoch() == epoch
     }
 
-    pub(crate) fn check_epoch(&self, epoch: u64) -> Result<()> {
-        self.check()?;
-        if epoch & MODE != FOREGROUND || self.epoch() != epoch {
-            Err(STALE)
-        } else {
-            Ok(())
-        }
-    }
-
     pub(crate) fn validate(&self, queued: &Queued) -> Result<()> {
-        if !queued.owner.ptr_eq(&Arc::downgrade(&self.0)) {
+        self.check()?;
+        if !queued.owner.ptr_eq(&Arc::downgrade(&self.0))
+            || queued.epoch & MODE != FOREGROUND
+            || self.epoch() != queued.epoch
+        {
             return Err(STALE);
         }
-        self.check_epoch(queued.epoch)?;
+        // A long file transfer or status exchange can outlive a button press.
+        // Expire the original intent, but never suppress a paired release.
+        if Instant::now() >= queued.until {
+            return Err(Error::Rejected("Команда Sony устарела и отменена"));
+        }
         queued.command.validate()
     }
 
     // Do not tear down the command socket between pressing and releasing a button.
-    pub(crate) fn protect_release(&self, epoch: u64) -> Result<Press> {
+    pub(crate) fn protect_release(&self, queued: &Queued) -> Result<Press> {
         let mut channel = self.0.channel.lock().unwrap();
-        self.check_epoch(epoch)?;
+        self.validate(queued)?;
         channel.pressed = true;
         Ok(Press(self.clone()))
     }
@@ -255,4 +257,16 @@ impl Drop for Press {
             ptp.close();
         }
     }
+}
+
+#[test]
+fn queued_commands_expire_even_without_reconnecting() {
+    // Exercise the real queue and clock without opening a transport.
+    let owner = Cancel::default();
+    let queued = owner.queue(Command::Photo);
+    assert!(owner.validate(&queued).is_ok());
+    std::thread::sleep(queued.until.saturating_duration_since(Instant::now()));
+    assert!(matches!(owner.validate(&queued), Err(Error::Rejected(_))));
+    assert!(owner.protect_release(&queued).is_err());
+    assert!(owner.validate(&owner.queue(Command::Af)).is_ok());
 }
