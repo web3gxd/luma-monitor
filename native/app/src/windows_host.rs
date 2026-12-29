@@ -209,6 +209,15 @@ impl Bridge {
             self.send(Event::Browse(0, classify(&paths), Ok(paths)));
         }
     }
+    fn update_area(&self, hwnd: HWND, shown: bool) {
+        if shown && let Some(s) = screen(hwnd) {
+            self.send(Event::Resize(s));
+            self.send(Event::Visible(true));
+        } else {
+            // A restored window may briefly have an empty client area.
+            self.send(Event::Visible(false));
+        }
+    }
     fn fullscreen(&self, hwnd: HWND, on: bool) {
         #[cfg(feature = "qa")]
         if self.qa.is_some() {
@@ -218,32 +227,34 @@ impl Bridge {
         // may be to the left of the primary screen, so keep signed coordinates.
         unsafe {
             let flags = SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE;
-            if on && self.placement.get().is_none() {
+            if on {
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
                 };
-                let mut place = WINDOWPLACEMENT {
-                    length: size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(hwnd, &mut place).is_err()
-                    || !GetMonitorInfoW(
-                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                        &mut info,
-                    )
+                if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
                     .as_bool()
                 {
                     return;
                 }
-                self.placement.set(Some(place));
+                // Refitting after a display change must preserve the windowed placement.
+                if self.placement.get().is_none() {
+                    let mut place = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut place).is_err() {
+                        return;
+                    }
+                    self.placement.set(Some(place));
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_STYLE,
+                        (GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_OVERLAPPEDWINDOW.0 as isize))
+                            | WS_POPUP.0 as isize,
+                    );
+                }
                 let r = info.rcMonitor;
-                SetWindowLongPtrW(
-                    hwnd,
-                    GWL_STYLE,
-                    (GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_OVERLAPPEDWINDOW.0 as isize))
-                        | WS_POPUP.0 as isize,
-                );
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -358,12 +369,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let _ = ValidateRect(Some(hwnd), None);
                 app.send(Event::Redraw);
             }
-            WM_SIZE => {
-                let visible = w.0 != SIZE_MINIMIZED as usize;
-                if visible && let Some(s) = screen(hwnd) {
-                    app.send(Event::Resize(s));
+            WM_SIZE => app.update_area(hwnd, w.0 != SIZE_MINIMIZED as usize),
+            WM_SHOWWINDOW => {
+                app.update_area(hwnd, w.0 != 0 && !IsIconic(hwnd).as_bool());
+                return None;
+            }
+            WM_DISPLAYCHANGE => {
+                if !IsIconic(hwnd).as_bool() && app.placement.get().is_some() {
+                    app.fullscreen(hwnd, true);
                 }
-                app.send(Event::Visible(visible));
+                app.send(Event::DisplayChanged);
+                app.update_area(
+                    hwnd,
+                    IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+                );
             }
             WM_DPICHANGED => {
                 if app.placement.get().is_none() {
@@ -429,7 +448,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.tracking.set(false);
                 app.send(Event::Pointer(Pointer::Leave, [0.; 2]));
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE => app.send(Event::Pointer(Pointer::Cancel, [0.; 2])),
+            WM_CAPTURECHANGED => app.send(Event::Pointer(Pointer::Cancel, [0.; 2])),
+            WM_CANCELMODE => {
+                app.send(Event::Pointer(Pointer::Cancel, [0.; 2]));
+                return None; // DefWindowProc also releases mouse capture.
+            }
             WM_KEYDOWN => app.send(Event::Key(KeyPress {
                 code: w.0 as u32,
                 ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,

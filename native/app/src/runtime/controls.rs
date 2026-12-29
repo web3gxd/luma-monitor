@@ -496,10 +496,13 @@ impl App {
         let now = Instant::now();
         match kind {
             Pointer::Cancel => {
-                self.camera.focus_pending = false;
-                self.drag = None;
-                self.m.down = None;
-                self.dirty = true;
+                // ReleaseCapture sends WM_CAPTURECHANGED even after a normal Up.
+                // Don't erase an already submitted focus tap on its way to Sony.
+                if self.drag.take().is_some() {
+                    self.camera.focus_pending = false;
+                    self.m.down = None;
+                    self.dirty = true;
+                }
             }
             Pointer::Leave => self.hover(None),
             Pointer::Right => {

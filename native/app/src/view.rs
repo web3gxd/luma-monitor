@@ -22,7 +22,7 @@ pub fn fit(area: Rect, aspect: f32, left: bool) -> Rect {
     }
     r
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub px: [u32; 2],
     pub scale: f32,

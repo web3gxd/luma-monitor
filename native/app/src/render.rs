@@ -121,6 +121,10 @@ impl Display {
             changed: true,
         })
     }
+    #[cfg(windows)]
+    pub(crate) fn invalidate(&mut self) {
+        self.changed = true;
+    }
     pub fn acquire(&mut self, device: &Device, px: [u32; 2]) -> Result<Option<SurfaceTexture>> {
         let max = device.limits().max_texture_dimension_2d;
         if px.iter().any(|&v| v == 0 || v > max) {

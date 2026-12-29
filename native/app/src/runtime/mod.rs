@@ -38,6 +38,8 @@ pub enum Event {
     Detach(Sender<()>),
     Visible(bool),
     Redraw,
+    #[cfg(windows)]
+    DisplayChanged,
     Close,
     HostGone,
     Expired,
@@ -143,6 +145,7 @@ struct App {
     redraw: bool,
     measure: bool,
     retry: Option<Instant>,
+    surface_misses: u8,
     cadence: crate::charts::Cadence,
     save_at: Option<Instant>,
     feedback_at: Option<Instant>,
@@ -243,6 +246,7 @@ impl App {
             redraw: true,
             measure: true,
             retry: None,
+            surface_misses: 0,
             cadence: crate::charts::Cadence::new(now),
             save_at: None,
             feedback_at: None,
@@ -303,6 +307,7 @@ impl App {
                 let display = Display::new(&self.gpu, surface, s.px)?;
                 self.display = Some(Attached { display, window });
                 self.resize(s);
+                self.changed();
             }
             Event::Resize(s) => self.resize(s),
             Event::Detach(reply) => {
@@ -312,6 +317,16 @@ impl App {
             }
             Event::Visible(on) => self.visibility(on),
             Event::Redraw => {
+                self.retry = None;
+                self.redraw = true;
+            }
+            #[cfg(windows)]
+            Event::DisplayChanged => {
+                if let Some(attached) = &mut self.display {
+                    attached.display.invalidate();
+                }
+                self.retry = None;
+                self.surface_misses = 0;
                 self.redraw = true;
             }
             Event::Close => self.close(),
@@ -384,6 +399,12 @@ impl App {
         Ok(())
     }
     fn resize(&mut self, s: Screen) {
+        // Repeated insets or WM_SIZE messages need not discard a held button,
+        // reset a scrolled menu or schedule a new scope pass.
+        if self.m.screen == s {
+            return;
+        }
+        self.surface_misses = 0;
         self.m.screen = s;
         self.drag = None;
         self.m.down = None;
@@ -436,6 +457,7 @@ impl App {
         } else {
             self.background_at = None;
             self.retry = None;
+            self.surface_misses = 0;
             self.fps_at = Instant::now();
             // sync_camera below rearms the watchdog only for a resumed
             // preview. A frozen frame and Studio review remain usable.
@@ -642,6 +664,14 @@ impl App {
         #[cfg(windows)]
         self.queue_thumbs();
     }
+    fn retry_surface(&mut self, first_ms: u64) {
+        // Timeouts can already have consumed a frame interval. Measure the
+        // pause from return, and back off if the same surface stays unavailable.
+        let delay = (first_ms << self.surface_misses).min(480);
+        self.surface_misses = (self.surface_misses + 1).min(6);
+        self.retry = Some(Instant::now() + Duration::from_millis(delay));
+        self.redraw = true;
+    }
     fn present(&mut self) -> Result<()> {
         let now = Instant::now();
         let px = self.m.screen.px;
@@ -665,10 +695,12 @@ impl App {
             .display
             .acquire(&self.gpu.device, px)
         {
-            Ok(Some(s)) => s,
+            Ok(Some(s)) => {
+                self.surface_misses = 0;
+                s
+            }
             Ok(None) => {
-                self.redraw = true;
-                self.retry = Some(now + Duration::from_millis(if self.fresh { 14 } else { 120 }));
+                self.retry_surface(if self.fresh { 14 } else { 120 });
                 return Ok(());
             }
             Err(_) => {
@@ -677,8 +709,7 @@ impl App {
                 let surface = window.surface(&self.instance)?;
                 let display = Display::new(&self.gpu, surface, px)?;
                 self.display = Some(Attached { display, window });
-                self.redraw = true;
-                self.retry = Some(now + Duration::from_millis(80));
+                self.retry_surface(80);
                 return Ok(());
             }
         };
@@ -725,7 +756,7 @@ impl App {
                 self.drop_packet();
                 self.fresh = false;
                 self.redraw = true;
-                self.retry = Some(now + Duration::from_millis(20));
+                self.retry = Some(Instant::now() + Duration::from_millis(20));
                 return Ok(());
             }
             Err(e) => return Err(e),
