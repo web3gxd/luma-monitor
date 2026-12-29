@@ -31,6 +31,10 @@ fn failure(op: u16, id: u32, phase: &str, error: io::Error) -> Error {
 pub(crate) trait Bulk {
     fn send(&mut self, data: &[u8]) -> io::Result<()>;
     fn receive(&mut self, data: &mut [u8]) -> io::Result<usize>;
+    fn receive_preview(&mut self, _id: u32, data: &mut [u8]) -> io::Result<usize> {
+        self.receive(data)
+    }
+    fn preview_ok(&mut self, _id: u32) {}
 }
 
 struct Stream<B> {
@@ -54,9 +58,9 @@ fn read_transfer(bulk: &mut impl Bulk, data: &mut [u8]) -> io::Result<usize> {
 }
 
 impl<B: Bulk> Stream<B> {
-    fn preview_chunk(&mut self, data: &mut [u8]) -> io::Result<usize> {
+    fn preview_chunk(&mut self, id: u32, data: &mut [u8]) -> io::Result<usize> {
         if self.pending.is_empty() {
-            return self.bulk.receive(data);
+            return self.bulk.receive_preview(id, data);
         }
         let pending = &self.buffer[std::mem::take(&mut self.pending)];
         data[..pending.len()].copy_from_slice(pending);
@@ -232,7 +236,8 @@ impl<B: Bulk> Transport for Ptp<B> {
         // Keep the normal I/O timeout for each read, but don't let a trickle
         // of partial packets keep shutdown alive. No clock reads during LIVE.
         let mut drain = None;
-        self.preview
+        let jpeg = self
+            .preview
             .read(id, |bytes| {
                 if self.stream.cancel.is_cancelled()
                     && drain.get_or_insert_with(std::time::Instant::now).elapsed()
@@ -240,7 +245,7 @@ impl<B: Bulk> Transport for Ptp<B> {
                 {
                     return Err(ErrorKind::ConnectionAborted.into());
                 }
-                self.stream.preview_chunk(bytes)
+                self.stream.preview_chunk(id, bytes)
             })
             .map_err(|error| {
                 if let Some(code) = error.get_ref().and_then(|e| e.downcast_ref::<PtpError>()) {
@@ -248,7 +253,13 @@ impl<B: Bulk> Transport for Ptp<B> {
                 } else {
                     failure(0x1009, id, "LIVE IN", error)
                 }
-            })
+            })?;
+        // A short positive read is not proof of recovery. Wait for both the
+        // complete JPEG and its matching PTP response before acknowledging it.
+        if jpeg.is_some() {
+            self.stream.bulk.preview_ok(id);
+        }
+        Ok(jpeg)
     }
 
     fn read_photo(&mut self, target: &mut [u8]) -> Result<()> {

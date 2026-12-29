@@ -48,7 +48,20 @@ fn invoke<'a, T: Default>(
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
-type Session = (i64, Sender<Event>);
+// Own the Android grant from the JNI callback through the last PTP reply.
+// This also runs when a queued connection is abandoned or its UI no longer exists.
+pub(crate) struct Grant {
+    pub usb: Option<luma_sony::AndroidUsb>,
+    host: Host,
+    session: u64,
+}
+impl Drop for Grant {
+    fn drop(&mut self) {
+        drop(self.usb.take());
+        (self.host)(Output::Released(self.session));
+    }
+}
+type Session = (i64, Sender<Event>, Host);
 // JNI entry points are called by one Activity on Android's main looper.
 // The serial avoids delivering a stale result to a replacement Activity.
 static CURRENT: Mutex<Option<Session>> = Mutex::new(None);
@@ -57,8 +70,8 @@ fn sender(id: i64) -> Option<Sender<Event>> {
         .lock()
         .ok()?
         .as_ref()
-        .filter(|(generation, _)| *generation == id)
-        .map(|(_, tx)| tx.clone())
+        .filter(|(generation, ..)| *generation == id)
+        .map(|(_, tx, _)| tx.clone())
 }
 fn send(id: i64, e: Event) {
     if let Some(tx) = sender(id) {
@@ -111,8 +124,12 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_create<'a>(
                     String::new(),
                 ),
                 Output::Export(p) => (7, 0, p.to_string_lossy().into_owned()),
-                Output::Prepare(session, Endpoint::Usb) => (8, session as i64, String::new()),
-                Output::Prepare(session, Endpoint::Wifi(_)) => (9, session as i64, String::new()),
+                Output::Prepare(session, Endpoint::Usb, recovery) => {
+                    (if recovery { 17 } else { 8 }, session as i64, String::new())
+                }
+                Output::Prepare(session, Endpoint::Wifi(_), _) => {
+                    (9, session as i64, String::new())
+                }
                 Output::Released(session) => (10, session as i64, String::new()),
                 Output::UsbStatus(session) => (16, session as i64, String::new()),
                 Output::VideoPermission => (11, 0, String::new()),
@@ -142,15 +159,15 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_create<'a>(
         guid[8..].copy_from_slice(&lo.to_be_bytes());
         let tx = start(Init {
             dir,
-            host,
+            host: host.clone(),
             guid,
             #[cfg(feature = "qa")]
             qa,
         })?;
-        if let Some((_, old)) = CURRENT
+        if let Some((_, old, _)) = CURRENT
             .lock()
             .map_err(|_| "Session lock")?
-            .replace((id, tx))
+            .replace((id, tx, host))
         {
             let _ = old.send(Event::HostGone);
         }
@@ -232,7 +249,7 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_signal(
         2 => {
             if let Ok(mut slot) = CURRENT.lock()
                 && slot.as_ref().is_some_and(|s| s.0 == id)
-                && let Some((_, tx)) = slot.take()
+                && let Some((_, tx, _)) = slot.take()
             {
                 let _ = tx.send(Event::HostGone);
             }
@@ -355,6 +372,16 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_document<'a>(
     })
 }
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_luma_monitor_NativeActivity_detached(
+    _: EnvUnowned<'_>,
+    _: JClass<'_>,
+    id: i64,
+    session: i64,
+) {
+    send(id, Event::UsbDetached(session as u64));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_luma_monitor_NativeActivity_prepared<'a>(
     scope: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -364,8 +391,16 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_prepared<'a>(
     input: i32,
     output: i32,
     error: JString<'a>,
-) {
+) -> jni::sys::jboolean {
     invoke(scope, |env| {
+        let Some((_, tx, host)) = CURRENT
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().filter(|s| s.0 == id).cloned())
+        else {
+            return Ok(false);
+        };
+        let session = session as u64;
         let error = error.try_to_string(env)?;
         let result = if !error.is_empty() {
             Err(error)
@@ -376,7 +411,8 @@ pub extern "system" fn Java_dev_luma_monitor_NativeActivity_prepared<'a>(
                 .map(Some)
                 .map_err(|e| e.to_string())
         };
-        send(id, Event::Prepared(session as u64, result, fd == -2));
-        Ok(())
+        let retained = result.is_ok();
+        let result = result.map(|usb| Some(Grant { usb, host, session }));
+        Ok(tx.send(Event::Prepared(session, result, fd == -2)).is_ok() && retained)
     })
 }

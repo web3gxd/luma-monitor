@@ -198,30 +198,35 @@ impl App {
                 self.prepared(self.camera.serial, Ok(None), false);
                 return;
             }
-            self.host(Output::Prepare(self.camera.serial, endpoint));
+            self.host(Output::Prepare(
+                self.camera.serial,
+                endpoint,
+                self.camera.tries > 0,
+            ));
         }
     }
     #[cfg(target_os = "android")]
     pub(super) fn prepared(
         &mut self,
         id: u64,
-        result: std::result::Result<Option<luma_sony::AndroidUsb>, String>,
+        result: std::result::Result<Option<crate::android::Grant>, String>,
         denied: bool,
     ) {
         if self.camera.serial != id || !self.camera.preparing {
-            self.host(Output::Released(id));
             return;
         }
         self.camera.preparing = false;
         let Some(endpoint) = self.camera.desired.clone() else {
-            self.host(Output::Released(id));
             return;
         };
         match result {
-            Ok(usb) => self.start_worker(Link {
+            // The grant may arrive after Home. Drop it without touching the camera.
+            // If still desired when the user returns, sync_camera will reopen it.
+            Ok(_) if !self.foreground() => (),
+            Ok(grant) => self.start_worker(Link {
                 endpoint,
                 guid: self.m.prefs.guid,
-                usb,
+                grant,
                 #[cfg(feature = "qa")]
                 loopback: self.init.qa.as_ref().and_then(|q| q.port),
                 #[cfg(feature = "qa")]
@@ -348,7 +353,8 @@ impl App {
         }
         match result {
             Report::Ready(s, at, link) => {
-                self.camera.ready_at = Some(Instant::now());
+                self.fps_at = Instant::now();
+                self.camera.ready_at = Some(self.fps_at);
                 self.m.camera.connecting = false;
                 self.m.camera.online = true;
                 self.m.camera.waiting = true;
@@ -441,7 +447,6 @@ impl App {
             Report::Fence => self.photo_fence(),
             Report::End(message) => {
                 self.camera.worker = None;
-                self.host(Output::Released(id));
                 self.camera.ready_at = None;
                 self.camera.status_until = None;
                 self.camera.resumed_at = None;
@@ -451,68 +456,86 @@ impl App {
                 }
                 if self.camera.stopping {
                     self.camera.stopping = false;
-                    if self.camera.desired.is_some() && self.foreground() {
-                        self.begin_link();
-                    }
-                    return;
-                }
-                self.camera.watchdog = None;
-                self.drop_packet();
-                self.stop_recording();
-                self.clear_camera_input();
-                let c = &mut self.m.camera;
-                let retry = (c.online || self.camera.tries > 0)
-                    && self.camera.tries < 3
-                    && self.camera.desired.is_some();
-                c.online = false;
-                c.connecting = retry;
-                self.m.frozen = false;
-                c.busy = false;
-                c.waiting = retry;
-                c.rec_pending = None;
-                c.status_stale = false;
-                c.status = Status::default();
-                // A failed reopen (e.g. OUT 1001) can obscure the original LIVE
-                // failure. Keep the first cause on screen, both in the menu.
-                if retry && self.camera.tries == 0 && self.camera.desired == Some(Endpoint::Usb) {
-                    self.camera.first_usb_error = message.clone();
-                }
-                c.hint = message.unwrap_or_else(|| "Связь с Sony прервана".into());
-                let detail = if !c.hint.chars().any(|ch| ('А'..='я').contains(&ch)) {
-                    let detail = c.hint.clone();
-                    c.hint = "Связь с Sony прервана. Проверь подключение".into();
-                    Some(detail)
                 } else {
-                    None
-                };
-                if retry {
-                    self.camera.tries += 1;
-                    self.camera.reconnect = Some(
-                        Instant::now() + Duration::from_millis(650 * (1 << self.camera.tries)),
-                    );
-                    c.hint = format!("Восстанавливаю связь с Sony · {}/3", self.camera.tries);
+                    self.connection_lost(message);
                 }
-                self.m.warning = c.hint.clone();
-                if !retry {
-                    let endpoint = self.camera.desired.take();
-                    let first_error = self.camera.first_usb_error.take();
-                    if let (Some(Endpoint::Usb), Some(first)) = (endpoint, first_error)
-                        && first != c.hint
-                    {
-                        self.m.warning.clone_from(&first);
-                        c.hint = format!("{first}. Повторное подключение · {}", c.hint);
-                    }
-                }
-                if !retry && let Some(detail) = detail {
-                    c.hint.push_str(" · ");
-                    c.hint.push_str(&detail);
-                }
-                if self.m.page == Some(Page::Controls) {
-                    self.m.open(Some(Page::Sources));
-                }
-                self.changed();
             }
         }
+    }
+    #[cfg(target_os = "android")]
+    pub(super) fn usb_detached(&mut self, id: u64) {
+        if id != self.camera.serial
+            || self.camera.desired != Some(Endpoint::Usb)
+            || self.camera.stopping
+        {
+            return;
+        }
+        let Some(worker) = &self.camera.worker else {
+            return;
+        };
+        // Hide live/REC state immediately, but retain the grant until the worker
+        // has actually left its blocking I/O. Ignore late replies from this session.
+        self.camera.stopping = true;
+        worker.stop();
+        self.connection_lost(Some("Sony отключена от USB".into()));
+    }
+    fn connection_lost(&mut self, message: Option<String>) {
+        self.m.fps = 0;
+        self.frames = 0;
+        self.camera.status_until = None;
+        self.camera.watchdog = None;
+        self.drop_packet();
+        self.stop_recording();
+        self.clear_camera_input();
+        let c = &mut self.m.camera;
+        let retry = (c.online || self.camera.tries > 0)
+            && self.camera.tries < 3
+            && self.camera.desired.is_some();
+        c.online = false;
+        c.connecting = retry;
+        self.m.frozen = false;
+        c.busy = false;
+        c.waiting = retry;
+        c.rec_pending = None;
+        c.status_stale = false;
+        c.status = Status::default();
+        // A failed reopen (e.g. OUT 1001) can obscure the original LIVE
+        // failure. Keep the first cause on screen, both in the menu.
+        if retry && self.camera.tries == 0 && self.camera.desired == Some(Endpoint::Usb) {
+            self.camera.first_usb_error = message.clone();
+        }
+        c.hint = message.unwrap_or_else(|| "Связь с Sony прервана".into());
+        let detail = if !c.hint.chars().any(|ch| ('А'..='я').contains(&ch)) {
+            let detail = c.hint.clone();
+            c.hint = "Связь с Sony прервана. Проверь подключение".into();
+            Some(detail)
+        } else {
+            None
+        };
+        if retry {
+            self.camera.tries += 1;
+            self.camera.reconnect =
+                Some(Instant::now() + Duration::from_millis(650 * (1 << self.camera.tries)));
+            c.hint = format!("Восстанавливаю связь с Sony · {}/3", self.camera.tries);
+        }
+        self.m.warning = c.hint.clone();
+        if !retry {
+            self.camera.desired = None;
+            if let Some(first) = self.camera.first_usb_error.take()
+                && first != c.hint
+            {
+                self.m.warning.clone_from(&first);
+                c.hint = format!("{first}. Повторное подключение · {}", c.hint);
+            }
+        }
+        if !retry && let Some(detail) = detail {
+            c.hint.push_str(" · ");
+            c.hint.push_str(&detail);
+        }
+        if self.m.page == Some(Page::Controls) {
+            self.m.open(Some(Page::Sources));
+        }
+        self.changed();
     }
     pub(super) fn camera_tick(&mut self, now: Instant) {
         if self.background_at.is_some_and(|t| t <= now) {
@@ -527,11 +550,9 @@ impl App {
             }
         }
         if self.camera.reconnect.is_some_and(|t| now >= t) {
-            if self.camera_mode().visible || self.camera_mode().tether {
-                self.begin_link();
-            } else {
-                self.camera.reconnect = None;
-            }
+            // sync_camera starts only after the previous worker has retired
+            // and the app can consume the connection again.
+            self.camera.reconnect = None;
         }
         if self
             .m

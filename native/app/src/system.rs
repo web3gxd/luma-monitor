@@ -21,7 +21,7 @@ pub enum Output {
     #[cfg(target_os = "android")]
     CancelBrowse,
     Export(PathBuf),
-    Prepare(u64, Endpoint),
+    Prepare(u64, Endpoint, bool),
     Released(u64),
     #[cfg(target_os = "android")]
     UsbStatus(u64),

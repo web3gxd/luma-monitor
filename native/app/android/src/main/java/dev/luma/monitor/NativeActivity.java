@@ -48,7 +48,8 @@ public final class NativeActivity extends Activity implements SurfaceHolder.Call
     private static native void paste(long id, String address);
     static native void document(long id, long ticket, String file, String error);
     static native boolean video(long id, long ticket, int fd);
-    static native void prepared(long id, long connection, int fd, int input, int output, String error);
+    static native void detached(long id, long connection);
+    static native boolean prepared(long id, long connection, int fd, int input, int output, String error);
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -300,7 +301,7 @@ public final class NativeActivity extends Activity implements SurfaceHolder.Call
                 case 14 -> files.cancelImport();
                 case 15 -> pasteAddress();
                 case 7 -> files.export(new File(data));
-                case 8, 9 -> access.prepare(arg, op == 8);
+                case 8, 9, 17 -> access.prepare(arg, op != 9, op == 17);
                 case 16 -> access.drain(arg);
                 case 11, 12 -> ask(op == 12);
                 case 13 -> { if (BuildConfig.DEBUG) trace(data); }

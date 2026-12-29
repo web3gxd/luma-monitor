@@ -3,6 +3,11 @@
 use crate::{Error, Result, usb::Bulk};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+const BULK_IN: usize = 16 * 1024;
+const SMALL_IN: usize = 4 * 1024;
+const _: () = assert!(SMALL_IN < BULK_IN && SMALL_IN.is_multiple_of(1024));
+
 // Duplicate inside the JNI callback, while Java still owns the grant. A
 // queued connection attempt must never refer to a recycled descriptor.
 #[derive(Debug)]
@@ -11,6 +16,8 @@ pub struct AndroidUsb {
     input: u8,
     output: u8,
     first: bool,
+    read_limit: usize,
+    awaiting_jpeg: bool,
 }
 impl AndroidUsb {
     pub fn claim(fd: i32, input: u8, output: u8) -> Result<Self> {
@@ -27,6 +34,8 @@ impl AndroidUsb {
             input,
             output,
             first: true,
+            read_limit: BULK_IN,
+            awaiting_jpeg: false,
         })
     }
 
@@ -133,12 +142,45 @@ impl Bulk for AndroidUsb {
     fn receive(&mut self, data: &mut [u8]) -> io::Result<usize> {
         // usbfs allocates a kernel buffer for each BULK request. Limit that
         // allocation without changing PTP sizes or copying the frame.
-        let len = data.len().min(16 * 1024);
+        let len = data.len().min(self.read_limit);
         let n = Transfer::read(&self.fd, self.input, &mut data[..len], self.timeout())?;
         if n > 0 {
             self.first = false;
         }
         Ok(n)
+    }
+
+    fn receive_preview(&mut self, id: u32, data: &mut [u8]) -> io::Result<usize> {
+        let first = match self.receive(data) {
+            Ok(n) => return Ok(n),
+            Err(error) => error,
+        };
+        if first.raw_os_error() != Some(libc::ENOMEM)
+            || self.read_limit <= SMALL_IN
+            || data.len() <= SMALL_IN
+        {
+            return Err(first);
+        }
+        // usbfs may refuse its temporary buffer before submitting an IN.
+        // Continue this same Live View reply once. No new OUT or control
+        // request. The parser still requires the complete data and matching ACK.
+        self.read_limit = SMALL_IN;
+        self.awaiting_jpeg = true;
+        log_failure(&format!("USB 12 · LIVE IN 1009 #{id} · 16 -> 4 KiB"));
+        self.receive(data).map_err(|error| {
+            log_failure(&format!(
+                "LIVE IN 1009 #{id} · 4 KiB failed ({:?})",
+                error.raw_os_error()
+            ));
+            first
+        })
+    }
+
+    fn preview_ok(&mut self, id: u32) {
+        if self.awaiting_jpeg {
+            self.awaiting_jpeg = false;
+            log_usb(4, &format!("LIVE IN 1009 #{id} · 4 KiB JPEG OK"));
+        }
     }
 }
 

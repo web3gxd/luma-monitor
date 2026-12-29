@@ -42,26 +42,28 @@ pub struct Link {
     pub endpoint: Endpoint,
     pub guid: [u8; 16],
     #[cfg(target_os = "android")]
-    pub usb: Option<luma_sony::AndroidUsb>,
+    pub grant: Option<crate::android::Grant>,
     #[cfg(feature = "qa")]
     pub loopback: Option<u16>,
     #[cfg(feature = "qa")]
     pub usb_replay: bool,
 }
 impl Link {
-    fn connect(self, cancel: Cancel) -> luma_sony::Result<Camera> {
+    fn connect(&mut self, cancel: Cancel) -> luma_sony::Result<Camera> {
         #[cfg(feature = "qa")]
         if let Some(port) = self.loopback {
             return Camera::loopback(port, cancel);
         }
-        match self.endpoint {
-            Endpoint::Wifi(ip) => Camera::wifi(&ip, self.guid, cancel),
+        match &self.endpoint {
+            Endpoint::Wifi(ip) => Camera::wifi(ip, self.guid, cancel),
             #[cfg(windows)]
             Endpoint::Usb => Camera::usb(cancel),
             #[cfg(target_os = "android")]
             Endpoint::Usb => {
                 let usb = self
-                    .usb
+                    .grant
+                    .as_mut()
+                    .and_then(|g| g.usb.take())
                     .ok_or(luma_sony::Error::Rejected("Нет доступа к USB"))?;
                 Camera::android(usb, cancel)
             }
@@ -86,7 +88,12 @@ pub struct Worker {
     wake: Option<Arc<Clock>>,
 }
 impl Worker {
-    pub fn spawn(id: u64, link: Link, mode: Mode, output: Sender<Event>) -> std::io::Result<Self> {
+    pub fn spawn(
+        id: u64,
+        mut link: Link,
+        mode: Mode,
+        output: Sender<Event>,
+    ) -> std::io::Result<Self> {
         let (send, rx) = mpsc::channel();
         let cancel = Cancel::default();
         #[cfg(windows)]
@@ -125,6 +132,9 @@ impl Worker {
                         replay,
                     )
                 });
+                // Drop the Android grant after Camera (including CloseSession)
+                // and before End can start a new connection.
+                drop(link);
                 let error = match result {
                     Err(luma_sony::Error::Cancelled) | Ok(()) => None,
                     Err(e) => Some(e.to_string()),

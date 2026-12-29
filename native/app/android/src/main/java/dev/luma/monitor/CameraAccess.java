@@ -23,14 +23,18 @@ import android.os.Looper;
 
 /** Main-looper lifetime of the USB grant or local Wi-Fi binding. Bulk I/O is Rust-owned. */
 final class CameraAccess implements AutoCloseable {
+    // All access is confined to the main looper. A replacement Activity can
+    // start while the previous worker is still draining a USB transaction.
+    private static long leaseOwner;
     private final Context app;
     private final long owner;
     private long active;
+    private boolean handedOff;
     private UsbDeviceConnection device;
     private UsbInterface ptp;
     private UsbRequest event;
     private ByteBuffer eventBytes;
-    private BroadcastReceiver receiver;
+    private BroadcastReceiver receiver, detachReceiver;
     private Network bound;
     private final Handler timer = new Handler(Looper.getMainLooper());
 
@@ -49,9 +53,20 @@ final class CameraAccess implements AutoCloseable {
         NativeActivity.prepared(owner, id, denied ? -2 : -1, 0, 0, error);
     }
 
+    private void deliver(long id, int fd, int input, int output) {
+        handedOff = NativeActivity.prepared(owner, id, fd, input, output, "");
+        if (!handedOff) close();
+    }
+
     @SuppressWarnings("deprecation")
-    void prepare(long id, boolean useUsb) {
-        close();
+    void prepare(long id, boolean useUsb, boolean recovery) {
+        if (id == active) return;
+        if (leaseOwner != 0) {
+            NativeActivity.prepared(owner, id, -2, 0, 0,
+                    "Предыдущее подключение Sony закрывается. Попробуй ещё раз");
+            return;
+        }
+        leaseOwner = owner;
         active = id;
         try {
             if (!useUsb) {
@@ -67,47 +82,80 @@ final class CameraAccess implements AutoCloseable {
                         }
                     }
                 }
-                NativeActivity.prepared(owner, id, -1, 0, 0, "");
+                deliver(id, -1, 0, 0);
                 return;
             }
             UsbManager usb = app.getSystemService(UsbManager.class);
             if (usb == null) { fail(id, "На устройстве нет USB Host"); return; }
-            UsbDevice camera = null;
-            UsbInterface iface = null;
-            for (UsbDevice candidate : usb.getDeviceList().values()) {
-                // Enumeration order is not a camera identity, especially after reconnect.
-                if (candidate.getVendorId() != 0x054c || candidate.getProductId() != 0x0d97) continue;
-                if (camera != null) { fail(id, "Подключи к USB одну Sony ZV-E10"); return; }
-                camera = candidate;
-                for (int i = 0; i < camera.getInterfaceCount(); i++) {
-                    UsbInterface port = camera.getInterface(i);
-                    if (port.getInterfaceClass() != UsbConstants.USB_CLASS_STILL_IMAGE || port.getAlternateSetting() != 0) continue;
-                    if (iface != null) { fail(id, "Неоднозначный интерфейс PC Remote"); return; }
-                    iface = port;
-                }
-            }
-            if (camera == null || iface == null) {
-                fail(id, "ZV-E10 не найдена. Проверь кабель OTG и режим PC Remote → USB");
-                return;
-            }
-            if (usb.hasPermission(camera)) claim(id, usb, camera, iface);
-            else grant(id, usb, camera, iface);
+            selectUsb(id, usb, null, recovery);
         } catch (RuntimeException error) {
             fail(id, useUsb ? "Нет доступа к USB. Проверь режим камеры" : "Нет доступа к сети Sony");
         }
     }
 
-    private void grant(long id, UsbManager usb, UsbDevice camera, UsbInterface iface) {
+    private void selectUsb(long id, UsbManager usb, String requested, boolean recovery) {
+        UsbDevice camera = null;
+        UsbInterface iface = null;
+        for (UsbDevice candidate : usb.getDeviceList().values()) {
+            // Enumeration order is not a camera identity, especially after reconnect.
+            if (candidate.getVendorId() != 0x054c || candidate.getProductId() != 0x0d97) continue;
+            if (camera != null) { fail(id, "Подключи к USB одну Sony ZV-E10", true); return; }
+            camera = candidate;
+            for (int i = 0; i < camera.getInterfaceCount(); i++) {
+                UsbInterface port = camera.getInterface(i);
+                if (port.getInterfaceClass() != UsbConstants.USB_CLASS_STILL_IMAGE || port.getAlternateSetting() != 0) continue;
+                if (iface != null) { fail(id, "Неоднозначный интерфейс PC Remote"); return; }
+                iface = port;
+            }
+        }
+        if (camera == null || iface == null) {
+            fail(id, "ZV-E10 не найдена. Проверь кабель OTG и режим PC Remote → USB");
+            return;
+        }
+        // The permission dialog can outlive a change of cable or hub. Only
+        // open a still unique device on the original path, using fresh descriptors.
+        if (requested == null) watchDetach(id, camera);
+        else if (!requested.equals(camera.getDeviceName())) {
+            fail(id, "Устройство USB сменилось. Выбери Sony ещё раз", true);
+            return;
+        }
+        if (usb.hasPermission(camera)) claim(id, usb, camera, iface);
+        else if (requested != null) fail(id, "Нужен доступ к ZV-E10 по USB", true);
+        else if (recovery) fail(id, "Снова выбери USB, чтобы разрешить доступ к Sony", true);
+        else grant(id, usb, camera);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void watchDetach(long id, UsbDevice camera) {
+        detachReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                if (detachReceiver != this || active != id
+                        || !UsbManager.ACTION_USB_DEVICE_DETACHED.equals(intent.getAction())) return;
+                UsbDevice unplugged = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (unplugged == null || !camera.getDeviceName().equals(unplugged.getDeviceName())) return;
+                if (handedOff) {
+                    trace("device detached");
+                    NativeActivity.detached(owner, id);
+                } else {
+                    fail(id, "Sony отключена от USB", true);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(detachReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else app.registerReceiver(detachReceiver, filter);
+    }
+
+    private void grant(long id, UsbManager usb, UsbDevice camera) {
         // Session numbers restart on Activity recreation. A previous permission
         // sheet can still return after its receiver has been unregistered.
         String action = app.getPackageName() + ".USB_" + java.util.UUID.randomUUID();
         receiver = new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
-                if (active != id || !action.equals(intent.getAction())) return;
+                if (receiver != this || active != id || !action.equals(intent.getAction())) return;
                 cancelGrant();
                 try {
-                    if (usb.hasPermission(camera)) claim(id, usb, camera, iface);
-                    else fail(id, "Нужен доступ к ZV-E10 по USB", true);
+                    selectUsb(id, usb, camera.getDeviceName(), false);
                 } catch (RuntimeException e) { fail(id, "Доступ к USB потерян"); }
             }
         };
@@ -165,7 +213,7 @@ final class CameraAccess implements AutoCloseable {
         if (fd < 0) { fail(id, "Соединение с USB закрыто"); return; }
         trace(event == null ? "claimed, interrupt IN unavailable" : "claimed, interrupt IN queued");
         traceDelay("claim", started);
-        NativeActivity.prepared(owner, id, fd, input, output, "");
+        deliver(id, fd, input, output);
     }
 
     // Invoked at the existing status cadence. No timer, polling thread,
@@ -216,19 +264,11 @@ final class CameraAccess implements AutoCloseable {
         if (elapsed > 16) trace(stage + " took " + elapsed + " ms");
     }
 
-    // releaseInterface acts on the shared USB connection even when Rust
-    // has duplicated the fd. Wait for the worker's CloseSession response.
-    // The fallback only runs if the native host exits without a callback.
+    // releaseInterface affects the worker's duplicate fd too. A pending
+    // permission can be cancelled now. Rust releases an accepted grant on drop.
     void retire(boolean changing) {
-        if (device == null) { close(); return; }
+        if (!handedOff) { close(); return; }
         trace(changing ? "recreating activity" : "destroying activity");
-        long session = active;
-        timer.postDelayed(() -> {
-            if (active == session) {
-                trace("release timeout");
-                close();
-            }
-        }, 6000);
     }
 
     void release(long caller, long id) {
@@ -237,7 +277,12 @@ final class CameraAccess implements AutoCloseable {
 
     @Override public void close() {
         active = 0;
+        handedOff = false;
         cancelGrant();
+        if (detachReceiver != null) {
+            try { app.unregisterReceiver(detachReceiver); } catch (IllegalArgumentException ignored) { }
+            detachReceiver = null;
+        }
         if (device != null) {
             long started = android.os.SystemClock.elapsedRealtime();
             stopEvents();
@@ -251,9 +296,14 @@ final class CameraAccess implements AutoCloseable {
             ptp = null;
         }
         if (bound != null) {
-            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-            if (cm != null && bound.equals(cm.getBoundNetworkForProcess())) cm.bindProcessToNetwork(null);
+            try {
+                ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+                if (cm != null && bound.equals(cm.getBoundNetworkForProcess())) cm.bindProcessToNetwork(null);
+            } catch (RuntimeException ignored) {
+                android.util.Log.w("LumaUSB", "Wi-Fi release failed");
+            }
             bound = null;
         }
+        if (leaseOwner == owner) leaseOwner = 0;
     }
 }

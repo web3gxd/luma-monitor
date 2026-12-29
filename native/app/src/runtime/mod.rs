@@ -52,9 +52,11 @@ pub enum Event {
     #[cfg(target_os = "android")]
     VideoDocument(u64, std::os::fd::OwnedFd),
     #[cfg(target_os = "android")]
+    UsbDetached(u64),
+    #[cfg(target_os = "android")]
     Prepared(
         u64,
-        std::result::Result<Option<luma_sony::AndroidUsb>, String>,
+        std::result::Result<Option<crate::android::Grant>, String>,
         bool,
     ),
     Camera(u64, camera::Report),
@@ -378,6 +380,8 @@ impl App {
             }
             #[cfg(target_os = "android")]
             Event::Prepared(id, result, denied) => self.prepared(id, result, denied),
+            #[cfg(target_os = "android")]
+            Event::UsbDetached(id) => self.usb_detached(id),
             Event::Camera(id, reply) => self.sony_report(id, reply),
             Event::Media(reply) => self.media_report(reply),
             Event::MediaReady(generation) => self.media_ready(generation),
